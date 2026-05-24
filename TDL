@@ -1,0 +1,292 @@
+  1. Compatibilité TinyDB
+
+     Si tu dis “remplacement de TinyDB”, il faut une couche compatible :
+
+     from utinydb import Query
+     User = Query()
+     db.search(User.name == "Alice")
+     db.table("users")
+     db.insert(...)
+     db.all()
+     db.remove(...)
+     db.truncate()
+
+     Sinon tu es plutôt une alternative inspirée de TinyDB, pas un remplacement.
+
+  2. API table()
+
+     TinyDB utilise beaucoup :
+
+     users = db.table("users")
+
+     Toi tu montres :
+
+     users = db["users"]
+
+     Garde db["users"], mais ajoute aussi db.table("users").
+
+  3. Doc IDs compatibles
+
+     TinyDB a des doc_id. Toi tu utilises _id. Il faut décider :
+      - soit _id seulement ;
+      - soit compat doc_id ;
+      - soit mapping interne _id <-> doc_id.
+  4. Storage backend pluggable
+
+     TinyDB permet de changer le stockage. Pour être plus complet, ajoute :
+
+     UTinyDB("data.json", storage=JSONStorage)
+     UTinyDB(storage=MemoryStorage)
+
+     Même si tes storages sont à toi, le point important est l’architecture
+     extensible.
+
+  5. Middleware de stockage
+
+     Exemple utile :
+      - cache en mémoire ;
+      - write-through ;
+      - compression ;
+      - chiffrement ;
+      - backup ;
+      - pretty/minified JSON.
+  6. Query cache
+
+     TinyDB a une logique de cache de requêtes. Si tu veux dépasser TinyDB
+     proprement :
+      - cache optionnel ;
+      - invalidation après insert/update/delete ;
+      - taille configurable ;
+      - désactivation possible.
+  7. SQL parser robuste
+
+     Dire “SQL support” implique beaucoup. Il faut clarifier le dialecte :
+      - seulement SELECT ?
+      - expressions arithmétiques ?
+      - alias ?
+      - parenthèses ?
+      - CASE WHEN ?
+      - LIKE ?
+      - IS NULL ?
+      - BETWEEN ?
+      - IN ?
+      - EXISTS ?
+      - fonctions ?
+      - ordre d’évaluation SQL ?
+  8. Plan d’exécution SQL
+
+     Si tu as SQL + index + JOIN, il faut au moins un mini planner :
+      - utiliser index si possible ;
+      - choisir ordre de jointure ;
+      - éviter scan complet quand un index existe ;
+      - expliquer ce qui est supporté.
+  9. EXPLAIN
+
+     Très utile si tu veux être sérieux :
+
+     db.sql("EXPLAIN SELECT * FROM users WHERE email = ?", email)
+
+     Retourne : scan table, index utilisé, join strategy.
+
+  10. Contraintes
+
+  Tu as index unique, mais il manque les contraintes explicites :
+
+  - unique ;
+  - required ;
+  - type ;
+  - default ;
+  - check function ;
+  - foreign key légère si tu supportes JOIN.
+
+  11. Validation optionnelle
+
+  Pas forcément un vrai schéma strict, mais quelque chose comme :
+
+  users.schema({
+      "email": str,
+      "age": int,
+      "role": {"in": ["admin", "user"]}
+  })
+
+  12. Migrations
+
+  Si tu ajoutes _meta, types spéciaux, index persistés, transactions, il faut :
+
+  db.version
+  db.migrate(...)
+
+  Sans migration, les fichiers anciens deviennent vite un problème.
+
+  13. Format fichier documenté
+
+  Il faut documenter exactement :
+
+  - où sont les tables ;
+  - où sont les métadonnées ;
+  - où sont les index ;
+  - comment sont encodés datetime, bytes, set, Decimal ;
+  - compatibilité entre versions.
+
+  14. Index persistants ou reconstruits
+
+  Tu dis “index en mémoire”. OK, mais il faut préciser :
+
+  - reconstruits au chargement ?
+  - déclarations d’index sauvegardées dans _meta ?
+  - index unique vérifié au reload ?
+  - que faire si le fichier JSON a été modifié à la main et viole l’unicité ?
+
+  15. Transactions réalistes
+
+  rollback en mémoire est simple. Mais il faut aussi préciser :
+
+  - rollback si exception ;
+  - rollback si erreur d’écriture ;
+  - crash pendant commit ;
+  - atomicité disque ;
+  - transaction imbriquée ou non ;
+  - isolation entre threads.
+
+  16. Écriture atomique sur disque
+
+  Essentiel :
+
+  - écrire fichier temporaire ;
+  - flush ;
+  - rename ;
+  - backup optionnel ;
+  - ne jamais laisser un JSON cassé après crash.
+
+  17. Concurrence fichier
+
+  Tu dis thread-safe avec RLock, mais ça ne protège pas deux processus Python
+  différents. Il manque :
+
+  - file lock optionnel ;
+  - comportement documenté si deux processus ouvrent le même fichier ;
+  - reload/detection modification externe.
+
+  18. Import/export plus complet
+
+  Tu as JSON/CSV. Ajoute :
+
+  - JSONL ;
+  - dump complet ;
+  - export table unique ;
+  - import avec merge/upsert/replace ;
+  - gestion encodage CSV ;
+  - conversion des types spéciaux.
+
+  19. Opérations atomiques plus nombreuses
+
+  Tu as increment, push, pull. Ajoute :
+
+  - set;
+  - unset/remove_field;
+  - rename;
+  - min;
+  - max;
+  - add_to_set;
+  - toggle;
+  - current_timestamp.
+
+  20. Projection avancée
+
+  Tu as fields et exclude. Il manque peut-être :
+
+  - dot notation :
+
+    fields=["name", "address.city"]
+
+  - alias :
+
+    SELECT address.city AS city
+
+  21. Nested documents
+
+  Tu mentionnes address.city, donc il faut vraiment supporter :
+
+  - lecture imbriquée ;
+  - update imbriqué ;
+  - index imbriqué ;
+  - requêtes sur listes imbriquées ;
+  - création automatique des chemins.
+
+  22. Sémantique des types
+
+  Très important en Python :
+
+  - 1 == True ou non ?
+  - comparaison int/float/Decimal ;
+  - tri entre None, string, number ;
+  - datetime timezone-aware vs naive ;
+  - bytes encodés comment.
+
+  23. Sécurité SQL
+
+  Si tu supportes SQL :
+
+  - paramètres obligatoires pour éviter injection ;
+  - pas d’exécution Python arbitraire ;
+  - parser contrôlé ;
+  - limites sur requêtes trop coûteuses ;
+  - messages d’erreur propres.
+
+  24. Erreurs typées
+
+  Ajoute une hiérarchie :
+
+  UTinyDBError
+  QueryError
+  SQLError
+  TransactionError
+  ConstraintError
+  StorageError
+  SerializationError
+
+  25. Tests de compatibilité
+
+  Pour dire “plus complet que TinyDB”, crée des tests qui montrent :
+
+  - les exemples TinyDB marchent ;
+  - les features TinyDB équivalentes marchent ;
+  - les nouvelles features UTinyDB marchent.
+
+  Le Plus Gros Manque
+
+  Le point le plus important : ta promesse est très large.
+
+  > SQL + JOIN + sous-requêtes + transactions + index + JSON lisible + zéro
+  > dépendance
+
+  C’est beaucoup. Pour être crédible, il faut un document “SQL dialect support”
+  très précis avec une matrice :
+
+  | SQL feature | Support |
+  |---|---|
+  | SELECT * | oui |
+  | WHERE | oui |
+  | JOIN | inner/left seulement |
+  | RIGHT JOIN | non |
+  | CASE WHEN | non |
+  | window functions | non |
+  | CTE WITH | non |
+  | correlated subqueries | oui/non |
+  | transactions crash-safe | oui/non |
+
+  Verdict
+
+  Pour être plus complet que TinyDB, il te manque surtout :
+
+  - compat API TinyDB ;
+  - storages/middlewares ;
+  - doc IDs compatibles ;
+  - dialecte SQL documenté ;
+  - EXPLAIN;
+  - contraintes/schema optionnel ;
+  - migrations ;
+  - atomic write ;
+  - file locking ;
+  - erreurs typées ;
+  - tests de compatibilité TinyDB.
