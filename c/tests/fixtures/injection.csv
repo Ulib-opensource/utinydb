@@ -1,0 +1,5 @@
+name,score
+=1+2,10
++cmd,20
+@SUM(A1),-5
+"=HYPERLINK(""http://evil"",""x"")","=quoted-stays-string"

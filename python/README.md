@@ -157,6 +157,38 @@ users.to_csv('u.csv', encoding='utf-8'); users.from_csv('u.csv')
 users.to_list(); users.from_list([...])
 ```
 
+### CSV (RFC 4180)
+
+RFC 4180 import/export (`utdb-csv` spec v1 — identical in all five
+builds; shared binary fixtures in `../c/tests/fixtures/*.csv`).
+
+```python
+users.to_csv('u.csv')                       # UTF-8, CRLF, minimal quoting
+users.to_csv_string(header=True, delimiter=',',
+                    escape_formulas=False, bom=False)
+users.from_csv('u.csv')                     # >= 0 rows, -1 = error (atomic)
+users.from_csv_string(text, infer_types=True)
+```
+
+**Guarantees**
+
+- Writing: CRLF endings, optional header, columns = union of fields with
+  `_id` first, spaces are data (never trimmed), internal `"` doubled.
+- Reading: CR/LF/CRLF, BOM ignored, blank lines skipped, last record may
+  lack its terminator, **a quoted field is always a string** (`"007`,
+  `""`, `"30"`).
+- Inference: empty → null, `true/false` → bool, integer without leading
+  zero → int, fraction/exponent → float, else string. Scalar-lookalike
+  strings are force-quoted at export so types survive the round trip.
+- CSV injection (OWASP ASVS V1.2.10): `escape_formulas=True` prefixes
+  `'` on strings starting with `= + - @ TAB CR LF`; numbers untouched.
+- Import is atomic: any structural error returns `-1` and leaves the
+  collection unchanged; `_id` kept when unique and in `[1, 2^31-1]`,
+  otherwise auto-assigned.
+
+**Limits**: no delimiter sniffing (pass the option), no `#` comments,
+header row required at import, single-byte delimiter.
+
 ---
 
 ## `_id` policy (doc IDs)
@@ -325,7 +357,7 @@ tests and tools that benefit from a human-readable JSON file.
 ## Tests
 
 ```bash
-pytest tests/ -q     # 371 tests
+pytest tests/ -q     # 391 tests
 ```
 
 Covers CRUD, fluent/dict/SQL queries, joins, aggregates, transactions,

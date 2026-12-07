@@ -474,6 +474,48 @@ UTINYDB_API int utinydb_export(UTinyDB *db, const char *path);
  * 1 = success, 0 = error (path unchanged on failure). */
 UTINYDB_API int utinydb_save_as(UTinyDB *db, const char *path);
 
+/* ============================================================
+ * CSV — RFC 4180 import/export (utdb-csv spec v1)
+ * ============================================================
+ * Writing: UTF-8, CRLF record endings (final CRLF included), minimal
+ * quoting (delimiter/quote/CR/LF only, internal quotes doubled),
+ * optional header row, columns = union of fields with _id first.
+ * Reading: CR/LF/CRLF accepted, BOM ignored, blank lines skipped, last
+ * record may lack its terminator, quoted content preserved verbatim.
+ * Type inference (infer_types): unquoted empty -> null, true/false ->
+ * bool, integer without leading zeros -> int, number with fraction or
+ * exponent -> float, else string. A QUOTED field is always a string
+ * ("007", "" and "30" round-trip as strings).
+ * escape_formulas prefixes a single quote on strings starting with
+ * = + - @ TAB CR LF (OWASP ASVS V1.2.10; numbers untouched).
+ * Import is atomic: the whole text/file is parsed first; any structural
+ * error leaves the collection unchanged and returns -1.
+ * _id column: valid unique ids in [1, INT_MAX] are preserved, anything
+ * else (invalid, duplicate, colliding) gets the next auto id. */
+
+typedef struct {
+    const char *delimiter;     /* single byte; NULL/"" -> ',' (default)  */
+    int  header;               /* 1 = write/require header row  (def 1)  */
+    int  infer_types;          /* 1 = infer types on import     (def 1)  */
+    int  escape_formulas;      /* 1 = prefix ' on =+-@...       (def 0)  */
+    int  bom;                  /* 1 = write UTF-8 BOM (export)   (def 0)  */
+} UtCsvOptions;
+
+UTINYDB_API void utinydb_csv_options_default(UtCsvOptions *opts);
+
+/* Render the collection as CSV text (caller frees; NULL on bad args). */
+UTINYDB_API char *ucol_to_csv(const UCollection *col, const UtCsvOptions *opts);
+/* Write CSV to a file. 1 = success, 0 = failure (bad args / I/O). */
+UTINYDB_API int ucol_export_csv(const UCollection *col, const char *path,
+                                const UtCsvOptions *opts);
+/* Import CSV text. Returns rows imported (>= 0) or -1 on a structural
+ * error (collection unchanged). */
+UTINYDB_API int ucol_from_csv(UCollection *col, const char *text,
+                              const UtCsvOptions *opts);
+/* Import a CSV file. Same return as ucol_from_csv (-1 on I/O too). */
+UTINYDB_API int ucol_import_csv(UCollection *col, const char *path,
+                                const UtCsvOptions *opts);
+
 /* Current path (NULL for in-memory databases). Owned by the db;
  * invalidated by save_as()/close(). */
 UTINYDB_API const char *utinydb_path(const UTinyDB *db);

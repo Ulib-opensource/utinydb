@@ -1,6 +1,11 @@
 # UTinyDB
 
 **Universal TinyDB** — base de donnees JSON a documents, zero dependance, ecrite en cinq langages.
+Import/export **CSV RFC 4180** (spec `utdb-csv` v1) disponible dans les 5 implementations :
+UTF-8 + CRLF, quoting minimal, header optionnel, inférence de types, préservation des `_id`,
+options `delimiter` / `header` / `inferTypes` / `escapeFormulas` (anti CSV-injection OWASP) / `bom`,
+import atomique (`-1` en cas d’erreur structurelle) et fixtures CSV binaires partagées
+(`c/tests/fixtures/*.csv`).
 
 | Langage | Dossier | Standard | Dependances |
 |---|---|---|---|
@@ -73,17 +78,17 @@ Les dependances (ulist, uio, uprintf, prism) doivent etre des depots voisins :
 
 ```bash
 make deps      # les clone a cote du depot
-make test      # les trois suites
+make test      # les cinq suites (715 tests)
 ```
 
 ```bash
-cd c && make test && make demo      # C11 — 96 tests
+cd c && make test && make demo      # C11 — 108 tests
 cd c && make test-asan test-threaded bench   # + ASan, concurrence, bench
-cd cpp && make test && make demo    # C++17 — 58 tests
+cd cpp && make test && make demo    # C++17 — 70 tests
 cd cpp && make bench                # micro-benchmark (1k/10k docs)
-cd java && make test && make demo   # Java 17 — 61 tests
+cd java && make test && make demo   # Java 17 — 73 tests
 cd java && make bench               # micro-benchmark
-cd php  && make test && make demo   # PHP 8.1 — 61 tests
+cd php  && make test && make demo   # PHP 8.1 — 73 tests
 cd php  && make bench               # micro-benchmark
 ```
 

@@ -34,7 +34,7 @@ try (Database db = Database.open("data.json")) {
 
 ```bash
 cd java
-make test      # build + run the suite (61 tests)
+make test      # build + run the suite (73 tests)
 make demo      # runnable tour of the API
 make bench     # micro-benchmark
 make clean
@@ -218,6 +218,36 @@ vary:
 | `find` (match on field) | ~4 ms/query (linear scan) |
 | `save` (atomic, 10 k docs) | ~32 ms |
 | `reload` (10 k docs) | ~110 ms |
+
+## CSV (RFC 4180)
+
+RFC 4180 import/export (`utdb-csv` spec v1 — identical in all five
+builds; shared binary fixtures in `../c/tests/fixtures/*.csv`).
+
+```java
+CsvOptions o = new CsvOptions();
+o.delimiter = ";"; o.escapeFormulas = true; o.bom = true;
+
+String text = c.toCsv(o);
+c.exportCsv("users.csv", o);               // false on I/O error
+int n = c.fromCsv(text, o);                // >= 0 rows, -1 = error (atomic)
+int m = c.importCsv("users.csv", o);
+```
+
+**Guarantees** — UTF-8, CRLF endings, minimal quoting, optional header,
+columns = union of fields with `_id` first, spaces are data. Reading
+accepts CR/LF/CRLF, skips blank lines, ignores the UTF-8 BOM and keeps
+the last record without terminator. **A quoted field is always a
+string** (`"007"`, `""`, `"30"`); inference maps empty → null,
+`true/false` → boolean, integer without leading zero → long, fraction
+or exponent → double, else string. `escapeFormulas` prefixes `'` on
+strings starting with `= + - @ TAB CR LF` (OWASP ASVS V1.2.10; numbers
+untouched). Import parses the whole text first: any structural error
+returns `-1` and leaves the collection unchanged; valid unique `_id`
+values in `[1, 2^31-1]` are preserved.
+
+**Limits**: no delimiter sniffing, no `#` comments, header required at
+import, single-byte delimiter.
 
 ## Limits — what this is NOT for
 

@@ -186,6 +186,25 @@ struct OpenOptions {
  * Collection — Named collection of documents
  * ============================================================ */
 
+/* CSV options — RFC 4180 import/export (utdb-csv spec v1).
+ * Writing: UTF-8, CRLF endings, minimal quoting, optional header,
+ * columns = union of fields with _id first. Reading: CR/LF/CRLF, BOM
+ * ignored, blank lines skipped, quoted cells preserved verbatim.
+ * infer_types: unquoted empty -> null, true/false -> bool, integer
+ * without leading zeros -> int, fraction/exponent -> float, else
+ * string; a QUOTED field is always a string ("007", "", "30").
+ * escape_formulas prefixes ' on strings starting with = + - @ tab CR
+ * LF (OWASP ASVS V1.2.10; numbers untouched).
+ * Import is atomic (any structural error leaves the collection
+ * unchanged and returns -1) and preserves valid unique _id values. */
+struct CsvOptions {
+    std::string delimiter = ",";   /* first byte used; empty = ','     */
+    bool header        = true;     /* write / require a header row    */
+    bool infer_types   = true;     /* infer bool/int/float on import  */
+    bool escape_formulas = false;  /* prefix ' on dangerous strings    */
+    bool bom           = false;    /* write a UTF-8 BOM (export only)  */
+};
+
 class Collection {
 public:
     /* Insert — doc is cloned internally; a user "_id" is ignored.
@@ -237,6 +256,18 @@ public:
     std::vector<const Doc*> find(const Doc& query, const FindOptions& opts) const;
 
     int count() const { return static_cast<int>(docs_.size()); }
+
+    /* CSV (RFC 4180) — src/utinydb_csv.cpp */
+    std::string to_csv(const CsvOptions& opts = CsvOptions{}) const;
+    /* 1 = success, 0 = failure (bad args / I/O). */
+    bool export_csv(const std::string& path,
+                    const CsvOptions& opts = CsvOptions{}) const;
+    /* Rows imported (>= 0) or -1 on a structural error (atomic). */
+    int from_csv(const std::string& text,
+                 const CsvOptions& opts = CsvOptions{});
+    /* Same, reading a file; -1 on I/O or structural error. */
+    int import_csv(const std::string& path,
+                   const CsvOptions& opts = CsvOptions{});
 
     /* Update — merges data fields into matching docs; "_id" in `data`
      * is never applied. Returns the number of updated docs. */
