@@ -1,0 +1,486 @@
+  API Et Erreurs
+
+  1. Remplacer les fonctions critiques void par int.
+  2. utinydb_save() doit retourner succès/erreur.
+  3. utinydb_reload() doit retourner succès/erreur.
+  4. utinydb_drop() doit dire si la collection existait.
+  5. ucol_update() doit retourner le nombre de documents modifiés.
+  6. ucol_delete() doit retourner le nombre de documents supprimés.
+  7. ucol_update_by_id() doit retourner 1 si modifié, 0 si absent, -1 si erreur.
+  8. ucol_delete_by_id() pareil.
+  9. Ajouter utinydb_last_error(db).
+  10. Ajouter utinydb_errno(db) ou des codes d’erreur enum.
+  11. Ajouter une fonction pour convertir une erreur en texte :
+
+  const char *utinydb_strerror(int code);
+
+  12. Définir tous les cas d’erreur : allocation, fichier absent, JSON invalide,
+     permission refusée, disque plein, type invalide.
+  13. Ne jamais échouer silencieusement.
+  14. Décider si NULL en paramètre est toléré ou erreur.
+  15. Documenter le comportement de chaque fonction avec NULL.
+
+  Ownership Mémoire
+
+  16. Documenter précisément qui possède quoi.
+  17. Dire que ucol_insert() clone le document.
+  18. Dire que l’appelant doit libérer le UDoc* original.
+  19. Dire que ucol_find() retourne un UVec* à libérer.
+  20. Dire que les UDoc* dans le UVec ne doivent pas être libérés.
+  21. Dire que ucol_get() retourne un pointeur interne.
+  22. Dire quand un pointeur devient invalide.
+  23. Dire si utinydb_reload() invalide les anciens UDoc*.
+  24. Dire si ucol_delete() invalide les pointeurs déjà obtenus.
+  25. Ajouter une fonction ucol_find_clone() si tu veux retourner des copies
+     indépendantes.
+  26. Ajouter udoc_clear() pour vider un document sans le libérer.
+  27. Ajouter udoc_reserve() si tu veux optimiser les gros documents.
+  28. Ajouter uvec_free() dans tous les exemples après find.
+
+  Const-Correctness
+
+  29. Ajouter const partout où possible.
+  30. udoc_get_*() devrait prendre const UDoc *.
+  31. udoc_has() devrait prendre const UDoc *.
+  32. udoc_id() devrait prendre const UDoc *.
+  33. udoc_field_count() devrait prendre const UDoc *.
+  34. ucol_find() devrait prendre const UCollection *.
+  35. ucol_get() devrait avoir une variante const.
+  36. ucol_count() devrait prendre const UCollection *.
+  37. utinydb_collection_count() devrait prendre const UTinyDB *.
+  38. Ajouter des variantes lecture seule si nécessaire :
+
+  const UDoc *ucol_get_const(const UCollection *col, long long id);
+
+  Identifiants _id
+
+  39. Protéger _id contre modification utilisateur.
+  40. Interdire udoc_set_int(doc, "_id", ...) hors interne, ou l’autoriser
+     seulement avant insertion avec règles strictes.
+  41. ucol_update() ne doit pas modifier _id.
+  42. ucol_insert() doit ignorer _id fourni ou refuser le document.
+  43. Documenter la politique choisie.
+  44. Au chargement, vérifier les _id manquants.
+  45. Au chargement, vérifier les _id dupliqués.
+  46. Au chargement, recalculer next_id = max(_id) + 1.
+  47. Refuser les _id négatifs ou zéro, sauf si tu les supportes officiellement.
+  48. Ajouter ucol_exists_id(col, id).
+  49. Ajouter ucol_next_id(col) en debug ou inspection.
+  50. Ajouter tests pour reload + auto-increment.
+
+  Persistance Fichier
+
+  51. Sauvegarde atomique obligatoire.
+  52. Écrire dans path.tmp.
+  53. Fermer le fichier temporaire correctement.
+  54. Remplacer l’ancien fichier seulement si l’écriture a réussi.
+  55. Garder éventuellement path.bak.
+  56. Ne jamais tronquer le fichier original avant d’avoir validé le nouveau.
+  57. Gérer disque plein.
+  58. Gérer permission refusée.
+  59. Gérer dossier inexistant.
+  60. Gérer fichier JSON invalide.
+  61. Gérer fichier vide.
+  62. Gérer fichier partiellement écrit.
+  63. Ajouter option backup_on_save.
+  64. Ajouter option pretty.
+  65. Ajouter option auto_save.
+  66. Ajouter option read_only.
+  67. Ajouter utinydb_path(db).
+  68. Ajouter utinydb_is_memory(db).
+  69. Ajouter utinydb_is_dirty(db).
+  70. Ajouter utinydb_mark_dirty(db) interne.
+  71. Sauver seulement si dirty.
+  72. utinydb_close() ne devrait pas masquer une erreur de save. En C, c’est
+     compliqué : ajouter utinydb_close_ex() qui retourne un code.
+  73. Alternative :
+
+  int utinydb_close(UTinyDB *db);
+
+  74. utinydb_export() doit préciser s’il change ou non le chemin courant.
+  75. Ajouter utinydb_save_as(db, path) si différent de export.
+
+  Auto-Save
+
+  76. Ne pas sauver après chaque insert dans insert_many.
+  77. Ajouter pause/resume auto-save :
+
+  utinydb_begin_batch(db);
+  utinydb_end_batch(db);
+
+  78. end_batch sauvegarde une seule fois si dirty.
+  79. Gérer batch imbriqué avec compteur.
+  80. En cas d’erreur pendant batch, garder état cohérent.
+  81. Ajouter tests auto-save off/on.
+  82. Ajouter tests insert_many avec auto-save.
+
+  Format JSON
+
+  83. Ajouter une section _meta.
+  84. Versionner le format :
+
+  "_meta": { "version": 1 }
+
+  85. Éviter collision entre collection utilisateur et _meta.
+  86. Interdire les noms de collection réservés.
+  87. Définir si le format racine est toujours un objet.
+  88. Définir si chaque collection est toujours un tableau.
+  89. Définir quoi faire si une collection contient autre chose qu’un tableau.
+  90. Définir quoi faire si un document n’est pas un objet.
+  91. Définir quoi faire si _id n’est pas entier.
+  92. Ajouter validation complète au chargement.
+  93. Ajouter fonction utinydb_validate_file(path).
+  94. Ajouter tests de fichiers corrompus.
+  95. Ajouter tests de JSON avec échappements string.
+  96. Ajouter tests Unicode si tu supportes UTF-8.
+  97. Ajouter tests nombres limites.
+  98. Ajouter tests bool/null.
+
+  Types Et Getters
+
+  99. Ajouter un enum de type :
+
+  typedef enum {
+      UDB_NULL,
+      UDB_STRING,
+      UDB_INT,
+      UDB_DOUBLE,
+      UDB_BOOL
+  } UDBType;
+
+  100. Ajouter udoc_type(doc, key).
+  101. Ajouter udoc_try_get_int().
+  102. Ajouter udoc_try_get_dbl().
+  103. Ajouter udoc_try_get_bool().
+  104. Ajouter udoc_try_get_str().
+  105. Les getters actuels avec valeur par défaut peuvent rester pour confort.
+  106. Ajouter getters avec valeur par défaut explicite :
+
+  long long udoc_get_int_or(doc, "age", -1);
+
+  107. Clarifier conversion entre int et double.
+  108. Décider si get_dbl() sur int retourne 25.0.
+  109. Décider si get_int() sur double tronque, refuse ou retourne défaut.
+  110. Ajouter tests de mismatch de type.
+  111. Ajouter udoc_set_strn() pour chaînes non null-terminated.
+  112. Ajouter udoc_get_str_len() si utile.
+  113. Dupliquer les strings à l’intérieur du doc.
+  114. Documenter la durée de vie des const char*.
+
+  Mutation Des Documents
+
+  115. udoc_set_*() devrait retourner int.
+  116. Gérer allocation impossible.
+  117. Si set échoue, ne pas corrompre l’ancien champ.
+  118. Ajouter udoc_remove_field() avec retour 1/0.
+  119. Ajouter udoc_rename_field() si utile.
+  120. Ajouter udoc_contains_key() alias plus clair que has.
+  121. Ajouter itération sur champs :
+
+  udoc_foreach(doc, key, value) { ... }
+
+  122. Ajouter comparaison de documents.
+  123. Ajouter udoc_equals(a, b).
+  124. Ajouter udoc_matches(doc, query) exposé publiquement.
+
+  Collections
+
+  125. Définir si utinydb_collection(db, name) crée automatiquement.
+  126. Ajouter utinydb_get_collection(db, name) qui ne crée pas.
+  127. Ajouter utinydb_has_collection(db, name).
+  128. Ajouter utinydb_collection_names(db).
+  129. Ajouter validation nom collection.
+  130. Interdire nom vide.
+  131. Interdire noms réservés.
+  132. Définir charset autorisé.
+  133. Ajouter ucol_name(col).
+  134. Ajouter ucol_database(col) si utile.
+  135. Ajouter ucol_clear() avec retour code.
+  136. Ajouter ucol_count() type size_t plutôt que int.
+  137. Ajouter ucol_is_empty().
+  138. Ajouter ucol_first(), ucol_last() éventuellement.
+  139. Ajouter ucol_insert_many() avec retour nombre inséré.
+  140. En cas d’échec au milieu de insert_many, définir comportement : partiel
+     ou rollback.
+
+  Requêtes
+
+  141. Égalité simple : OK pour v1.
+  142. Ajouter exists field.
+  143. Ajouter not equals.
+  144. Ajouter greater than.
+  145. Ajouter greater or equal.
+  146. Ajouter less than.
+  147. Ajouter less or equal.
+  148. Ajouter contains pour string.
+  149. Ajouter starts_with.
+  150. Ajouter ends_with.
+  151. Ajouter AND implicite entre champs.
+  152. Ajouter OR seulement si tu peux garder API simple.
+  153. Ajouter limite :
+
+  ucol_find_limit(col, q, 10);
+
+  154. Ajouter offset.
+  155. Ajouter tri asc/desc.
+  156. Ajouter projection de champs si utile.
+  157. Ajouter ucol_count_where(col, q).
+  158. Ajouter ucol_delete_where.
+  159. Ajouter tests query type mismatch.
+  160. Ajouter tests query missing field.
+  161. Ajouter tests query null.
+
+  Résultats
+
+  162. UVec* de résultats doit clairement contenir des pointeurs internes.
+  163. Ajouter type spécialisé UResult.
+  164. UResult pourrait porter count + ownership + erreur.
+  165. Ajouter uresult_free().
+  166. Ajouter uresult_count().
+  167. Ajouter uresult_get(i).
+  170. Ajouter itération stable documentée.
+
+  Indexation
+
+  171. Recherche linéaire OK en v1, mais documenter.
+  172. Ajouter index optionnels par champ plus tard.
+  173. API possible :
+
+  ucol_create_index(col, "role");
+  ucol_drop_index(col, "role");
+
+  174. Index seulement pour types simples.
+  175. Gérer mise à jour index sur insert/update/delete.
+  176. Gérer reload avec reconstruction index.
+  177. Ajouter test cohérence index.
+  178. Ajouter fallback scan si pas d’index.
+  179. Ne pas ajouter d’index trop tôt si la lib vise tiny.
+
+  Transactions / Batch
+
+  180. Ne pas prétendre être transactionnel si tu ne l’es pas.
+  181. Ajouter batch simple plutôt que vraie transaction.
+  182. Option :
+
+  utinydb_begin(db);
+  utinydb_commit(db);
+  utinydb_rollback(db);
+
+  183. Mais rollback demande snapshot ou journal.
+  184. Pour v1, documenter “no transactions”.
+  185. Pour v2, envisager journal append-only.
+  186. Ajouter journal .log seulement si nécessaire.
+  187. Garder le scope petit.
+
+  Concurrence
+
+  188. Documenter single-thread ou thread-safe.
+  189. Si thread-safe : ajouter mutex dans UTinyDB.
+  190. Protéger collections et documents.
+  191. Définir si les pointeurs retournés restent valides après unlock.
+  194. Ajouter option compile-time UTINYDB_THREAD_SAFE.
+  195. Multi-process : documenter non supporté.
+  196. Si tu veux le supporter : file lock.
+  197. Gérer lock Windows/POSIX différemment.
+
+  Robustesse Mémoire
+
+  199. Tester avec ASan.
+  200. Tester avec UBSan si possible.
+  201. Tester avec Valgrind.
+  202. Tester toutes les erreurs d’allocation si tu peux injecter un allocator.
+  203. Ajouter allocator custom optionnel :
+
+  utinydb_set_allocator(malloc_fn, free_fn);
+
+  204. Pas nécessaire en v1, mais utile en C.
+  205. Toujours vérifier malloc.
+  206. Toujours préserver l’ancien état si realloc échoue.
+  207. Éviter integer overflow sur tailles.
+  208. Utiliser size_t pour counts/capacités.
+  209. Ne pas utiliser int pour nombre de documents.
+  210. Vérifier limites de long long.
+
+  Sécurité Parser JSON
+
+  211. Limiter profondeur de parsing.
+  212. Limiter taille fichier si nécessaire.
+  213. Détecter nombres trop grands.
+  214. Détecter strings non terminées.
+  215. Gérer échappements invalides.
+  216. Gérer \uXXXX ou documenter non support.
+  217. Refuser trailing garbage.
+  218. Refuser JSON partiel.
+  219. Fuzzer le parser.
+  220. Ajouter tests corpus JSON invalides.
+  221. Ne jamais lire hors buffer.
+  222. Ne jamais supposer '\0' si tu parses avec taille.
+  223. Utiliser longueur de buffer partout.
+  224. Ajouter test fichier sans newline final.
+
+  Performance
+
+  225. Documenter complexités :
+
+  - insert : O(1) amorti
+  - find : O(n * champs_query)
+  - save : O(taille DB)
+  - reload : O(taille fichier)
+
+  226. Ajouter benchmark 100 docs.
+  227. Benchmark 1k docs.
+  228. Benchmark 10k docs.
+  229. Benchmark save/reload.
+  230. Benchmark find par champ.
+  231. Benchmark insert_many.
+  232. Éviter save répétitif.
+  233. Préallouer dans insert_many.
+  234. Éviter copies inutiles de string.
+  235. Mais ne pas sacrifier la simplicité trop tôt.
+
+  Agrégations
+
+  236. Définir comportement sur champ absent.
+  237. Définir comportement sur type non numérique.
+  238. Définir comportement sur collection vide.
+  239. min/max devraient retourner succès + out param :
+
+  int ucol_min_int(col, "age", long long *out);
+
+  240. avg devrait retourner int + double out.
+  241. Éviter valeur magique 0 si aucun résultat.
+  242. Ajouter count_field(col, field).
+  243. Ajouter tests mixed int/double.
+  244. Ajouter tests champ absent.
+  245. Ajouter tests collection vide.
+
+  Nommage
+
+  246. En C, préfixe cohérent partout.
+  247. Choisir utinydb_, ucol_, udoc_.
+  249. Macro ucol_foreach doit être robuste.
+  250. Macro doit éviter double évaluation.
+  251. Documenter variable créée par macro.
+  252. Ajouter alternative sans macro :
+
+  size_t uvec_count(results);
+  UDoc *uvec_get_doc(results, i);
+
+  253. Ne pas exposer trop de structures internes.
+  254. Utiliser types opaques :
+
+  typedef struct UTinyDB UTinyDB;
+
+  259. Documenter chaque fonction.
+  260. Ajouter version :
+
+  #define UTINYDB_VERSION_MAJOR 1
+
+  261. Ajouter utinydb_version().
+  262. Ajouter configuration compile-time.
+  263. Ajouter UTINYDB_API pour export DLL Windows.
+  264. Ajouter UTINYDB_STATIC option.
+
+  Portabilité
+
+  265. Tester Linux.
+  266. Tester macOS.
+  267. Tester Windows si tu vises portable.
+  268. Attention rename overwrite Windows.
+  269. Attention séparateurs de chemin.
+  270. Attention fsync absent Windows.
+  271. Attention format printf long long.
+  272. Éviter fonctions POSIX si tu dis C11 portable.
+  273. Si tu utilises POSIX, documenter.
+  274. Gérer CRLF.
+  275. Gérer chemins UTF-8 Windows ou documenter limite.
+
+  Build
+
+  276. Makefile OK, mais ajouter exemples d’intégration.
+  277. Ajouter build static library.
+  278. Ajouter build shared library si utile.
+  279. Ajouter make install optionnel.
+  280. Ajouter pkg-config éventuellement.
+  281. Ajouter CMake si tu veux adoption plus large.
+  282. Ajouter Meson seulement si ton écosystème l’utilise.
+  284. Ajouter flags warnings :
+
+  -Wall -Wextra -Wpedantic -Wconversion
+
+  285. Tester avec clang.
+  286. Tester avec gcc.
+  287. Ajouter -Werror en CI, pas forcément pour utilisateurs.
+
+  Tests
+
+  288. Tests unitaires UDoc.
+  289. Tests insert/get.
+  290. Tests find.
+  291. Tests update.
+  292. Tests delete.
+  293. Tests persistence.
+  294. Tests reload.
+  295. Tests export.
+  296. Tests in-memory.
+  297. Tests auto-save.
+  298. Tests pretty/minified.
+  299. Tests JSON invalide.
+  300. Tests fichier vide.
+  301. Tests fichier inexistant.
+  302. Tests permission refusée si possible.
+  303. Tests strings échappées.
+  304. Tests nombres limites.
+  305. Tests bool/null.
+  306. Tests _id duplication.
+  307. Tests _id protection.
+  308. Tests batch.
+  309. Tests aggregations vides.
+  310. Tests ASan.
+  311. Tests Valgrind.
+  312. Ajouter fuzzing parser JSON si parser maison.
+  313. Ajouter tests de non-régression avec fichiers fixtures.
+
+  Documentation
+
+  314. Expliquer clairement que c’est une mini DB.
+  315. Dire “not ACID”.
+  316. Dire “not multi-process”.
+  317. Dire “linear scans”.
+  318. Dire “small datasets”.
+  319. Dire “human-readable JSON”.
+  320. Ajouter section “When not to use”.
+  321. Recommander SQLite si besoin de transactions/index/concurrence.
+  322. Ajouter exemples réalistes.
+  323. Ajouter exemple erreur :
+
+  if (!db) { ... }
+
+  324. Ajouter exemple try_get.
+  325. Ajouter exemple batch.
+  326. Ajouter exemple export.
+  327. Ajouter tableau ownership.
+  328. Ajouter tableau complexité.
+  329. Ajouter format fichier officiel.
+  330. Ajouter changelog.
+  331. Ajouter roadmap.
+  332. Ajouter limites de taille recommandées.
+
+  Design Scientifique / Précision
+
+  333. Définir invariants internes :
+
+  - chaque collection a un nom unique ;
+  - chaque document inséré a un _id unique ;
+  - next_id > max(_id) ;
+  - un document appartient à une seule collection ;
+  - les pointeurs internes sont invalidés par reload/delete/clear.
+
+  334. Définir préconditions de chaque fonction.
+  335. Définir postconditions.
+  336. Définir ownership formel.
+  337. Définir complexité temporelle.
+  338. Définir complexité mémoire.
+  339. Définir modèle de panne.
+  342. Définir compatibilité format entre versions.
+  343. Ajouter tests qui vérifient les invariants après chaque opération.
