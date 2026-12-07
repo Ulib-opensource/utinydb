@@ -28,6 +28,21 @@ class Query:
         self._field = field
         self._test_fn: Callable[[dict], bool] | None = None
 
+    # -- TinyDB-style access: User.name / User['name']['city'] --
+
+    def __getattr__(self, name: str) -> "Query":
+        if name.startswith('_'):
+            raise AttributeError(name)
+        # TinyDB: User = Query(); User.name == 'Alice'
+        if self._field is None:
+            return Query(name)
+        return Query(f"{self._field}.{name}")
+
+    def __getitem__(self, key: Any) -> "Query":
+        if self._field is None:
+            return Query(str(key))
+        return Query(f"{self._field}.{key}")
+
     # -- internal helpers --
 
     def _make(self, fn: Callable[[dict], bool]) -> Query:
@@ -54,43 +69,72 @@ class Query:
         field = self._field
         def _fn(doc, f=field, o=other):
             v = _resolve(doc, f)
-            return v is not _MISSING and v > o
+            if v is _MISSING:
+                return False
+            try:
+                return v > o
+            except TypeError:
+                return False  # incomparable types never match (documented)
         return self._make(_fn)
 
     def __ge__(self, other: Any) -> Query:
         field = self._field
         def _fn(doc, f=field, o=other):
             v = _resolve(doc, f)
-            return v is not _MISSING and v >= o
+            if v is _MISSING:
+                return False
+            try:
+                return v >= o
+            except TypeError:
+                return False
         return self._make(_fn)
 
     def __lt__(self, other: Any) -> Query:
         field = self._field
         def _fn(doc, f=field, o=other):
             v = _resolve(doc, f)
-            return v is not _MISSING and v < o
+            if v is _MISSING:
+                return False
+            try:
+                return v < o
+            except TypeError:
+                return False
         return self._make(_fn)
 
     def __le__(self, other: Any) -> Query:
         field = self._field
         def _fn(doc, f=field, o=other):
             v = _resolve(doc, f)
-            return v is not _MISSING and v <= o
+            if v is _MISSING:
+                return False
+            try:
+                return v <= o
+            except TypeError:
+                return False
         return self._make(_fn)
 
     # -- string operators --
 
     def contains(self, substr: str) -> Query:
         field = self._field
-        return self._make(lambda doc, f=field, s=substr: s in str(_resolve(doc, f)))
+        def _fn(doc, f=field, s=substr):
+            v = _resolve(doc, f)
+            return isinstance(v, str) and s in v
+        return self._make(_fn)
 
     def startswith(self, prefix: str) -> Query:
         field = self._field
-        return self._make(lambda doc, f=field, p=prefix: str(_resolve(doc, f)).startswith(p))
+        def _fn(doc, f=field, p=prefix):
+            v = _resolve(doc, f)
+            return isinstance(v, str) and v.startswith(p)
+        return self._make(_fn)
 
     def endswith(self, suffix: str) -> Query:
         field = self._field
-        return self._make(lambda doc, f=field, s=suffix: str(_resolve(doc, f)).endswith(s))
+        def _fn(doc, f=field, s=suffix):
+            v = _resolve(doc, f)
+            return isinstance(v, str) and v.endswith(s)
+        return self._make(_fn)
 
     def matches(self, pattern: str) -> Query:
         field = self._field
@@ -161,7 +205,12 @@ class Query:
         field = self._field
         def _fn(doc, f=field, lo=low, hi=high):
             val = _resolve(doc, f)
-            return val is not _MISSING and lo <= val <= hi
+            if val is _MISSING:
+                return False
+            try:
+                return lo <= val <= hi
+            except TypeError:
+                return False
         return self._make(_fn)
 
     # -- custom test --
@@ -191,3 +240,6 @@ class Query:
 def where(field: str) -> Query:
     """Create a fluent query on a field."""
     return Query(field)
+
+
+# TinyDB-compatible attribute/item chaining is added to Query below.

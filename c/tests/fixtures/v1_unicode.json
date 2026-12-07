@@ -1,0 +1,6 @@
+{
+  "_meta": {"version": 1},
+  "i18n": [
+    {"_id": 1, "greeting": "caf\u00e9 \u2713 \ud83c\udf0d", "escaped": "A\u00e9\u20ac", "ctrl": "a\u0001b"}
+  ]
+}

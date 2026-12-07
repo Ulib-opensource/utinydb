@@ -1,16 +1,35 @@
 /*
- * utinydb.c — Core implementation: UDoc, UCollection, UTinyDB
+ * utinydb.c — Core implementation: UVal, UDoc, UCollection, UTinyDB
  */
 
-#include "utinydb.h"
+#include "utinydb_internal.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
+
+#ifdef UTINYDB_THREAD_SAFE
+#include <pthread.h>
+#endif
 
 /* ============================================================
- * Internal helpers
+ * Allocator (custom hooks, libc by default)
  * ============================================================ */
 
-static void *utdb__malloc(size_t size)
+static UTinyDBAllocFn   utdb_alloc_fn   = NULL;
+static UTinyDBReallocFn utdb_realloc_fn = NULL;
+static UTinyDBFreeFn    utdb_free_fn    = NULL;
+
+void utinydb_set_allocator(UTinyDBAllocFn a, UTinyDBReallocFn r, UTinyDBFreeFn f)
 {
-    void *p = malloc(size);
+    utdb_alloc_fn   = a;
+    utdb_realloc_fn = r;
+    utdb_free_fn    = f;
+}
+
+void *utdb__malloc(size_t size)
+{
+    void *p = utdb_alloc_fn ? utdb_alloc_fn(size) : malloc(size);
     if (!p) {
         ufprintf(stderr, "utinydb: out of memory (%zu bytes)\n", size);
         exit(1);
@@ -18,9 +37,9 @@ static void *utdb__malloc(size_t size)
     return p;
 }
 
-static void *utdb__realloc(void *ptr, size_t size)
+void *utdb__realloc(void *ptr, size_t size)
 {
-    void *p = realloc(ptr, size);
+    void *p = utdb_realloc_fn ? utdb_realloc_fn(ptr, size) : realloc(ptr, size);
     if (!p && size > 0) {
         ufprintf(stderr, "utinydb: out of memory (realloc %zu bytes)\n", size);
         exit(1);
@@ -28,7 +47,15 @@ static void *utdb__realloc(void *ptr, size_t size)
     return p;
 }
 
-static char *utdb__strdup(const char *s)
+void *utdb__free(void *ptr)
+{
+    if (!ptr) return NULL;
+    if (utdb_free_fn) utdb_free_fn(ptr);
+    else free(ptr);
+    return NULL;
+}
+
+char *utdb__strdup(const char *s)
 {
     if (!s) return NULL;
     size_t len = strlen(s);
@@ -37,28 +64,145 @@ static char *utdb__strdup(const char *s)
     return dup;
 }
 
-static void utdb__auto_save(UTinyDB *db)
+/* ============================================================
+ * Thread-safety shims (no-ops without UTINYDB_THREAD_SAFE)
+ * ============================================================ */
+
+void utdb__lock(UTinyDB *db)
 {
-    if (db && db->auto_save) {
-        utinydb_save(db);
-    }
+#ifdef UTINYDB_THREAD_SAFE
+    if (db) pthread_mutex_lock(&db->mutex);
+#else
+    (void)db;
+#endif
+}
+
+void utdb__unlock(UTinyDB *db)
+{
+#ifdef UTINYDB_THREAD_SAFE
+    if (db) pthread_mutex_unlock(&db->mutex);
+#else
+    (void)db;
+#endif
 }
 
 /* ============================================================
- * UVal helpers
+ * UVal — constructors / deep free / clone / equality
  * ============================================================ */
 
-static void uval_free(UVal *v)
+UVal uval_null(void)
 {
-    if (v->type == UTDB_STRING) {
-        free(v->str_val);
-        v->str_val = NULL;
+    UVal v;
+    v.type = UTDB_NULL;
+    v.int_val = 0;
+    return v;
+}
+
+UVal uval_bool(int b)
+{
+    UVal v;
+    v.type = UTDB_BOOL;
+    v.bool_val = b ? 1 : 0;
+    return v;
+}
+
+UVal uval_int(long long i)
+{
+    UVal v;
+    v.type = UTDB_INT;
+    v.int_val = i;
+    return v;
+}
+
+UVal uval_dbl(double d)
+{
+    UVal v;
+    v.type = UTDB_DOUBLE;
+    v.dbl_val = d;
+    return v;
+}
+
+UVal uval_str(const char *s)
+{
+    UVal v;
+    v.type = UTDB_STRING;
+    v.str_val = s ? utdb__strdup(s) : NULL;
+    return v;
+}
+
+UVal uval_object(UDoc *owned)
+{
+    UVal v;
+    v.type = UTDB_OBJECT;
+    v.obj_val = owned;
+    return v;
+}
+
+UVal uval_array(UVec *owned)
+{
+    UVal v;
+    v.type = UTDB_ARRAY;
+    v.arr_val = owned;
+    return v;
+}
+
+void uval_free(UVal *v)
+{
+    if (!v) return;
+    switch (v->type) {
+        case UTDB_STRING:
+            utdb__free(v->str_val);
+            v->str_val = NULL;
+            break;
+        case UTDB_OBJECT:
+            udoc_free(v->obj_val);
+            v->obj_val = NULL;
+            break;
+        case UTDB_ARRAY:
+            if (v->arr_val) {
+                for (int i = 0; i < uvec_size(v->arr_val); i++)
+                    uval_free((UVal *)uvec_get(v->arr_val, i));
+                uvec_free(v->arr_val);
+                v->arr_val = NULL;
+            }
+            break;
+        default:
+            break;
     }
     v->type = UTDB_NULL;
 }
 
-static int uval_eq(const UVal *a, const UVal *b)
+UVal uval_clone(const UVal *v)
 {
+    if (!v) return uval_null();
+    switch (v->type) {
+        case UTDB_BOOL:   return uval_bool(v->bool_val);
+        case UTDB_INT:    return uval_int(v->int_val);
+        case UTDB_DOUBLE: return uval_dbl(v->dbl_val);
+        case UTDB_STRING: return uval_str(v->str_val);
+        case UTDB_OBJECT:
+            return uval_object(v->obj_val ? udoc_clone(v->obj_val) : NULL);
+        case UTDB_ARRAY: {
+            UVal out = uval_null();
+            out.type = UTDB_ARRAY;
+            out.arr_val = v->arr_val ? uvec_new(sizeof(UVal)) : NULL;
+            if (out.arr_val) {
+                for (int i = 0; i < uvec_size(v->arr_val); i++) {
+                    UVal e = uval_clone((const UVal *)uvec_get(v->arr_val, i));
+                    uvec_add(out.arr_val, &e);
+                }
+            }
+            return out;
+        }
+        case UTDB_NULL:
+        default:
+            return uval_null();
+    }
+}
+
+int uval_eq(const UVal *a, const UVal *b)
+{
+    if (!a || !b) return a == b;
     if (a->type != b->type) return 0;
     switch (a->type) {
         case UTDB_NULL:   return 1;
@@ -69,6 +213,18 @@ static int uval_eq(const UVal *a, const UVal *b)
             if (!a->str_val && !b->str_val) return 1;
             if (!a->str_val || !b->str_val) return 0;
             return strcmp(a->str_val, b->str_val) == 0;
+        case UTDB_OBJECT:
+            return udoc_equals(a->obj_val, b->obj_val);
+        case UTDB_ARRAY: {
+            if (!a->arr_val || !b->arr_val) return a->arr_val == b->arr_val;
+            if (uvec_size(a->arr_val) != uvec_size(b->arr_val)) return 0;
+            for (int i = 0; i < uvec_size(a->arr_val); i++) {
+                if (!uval_eq((const UVal *)uvec_get(a->arr_val, i),
+                             (const UVal *)uvec_get(b->arr_val, i)))
+                    return 0;
+            }
+            return 1;
+        }
     }
     return 0;
 }
@@ -92,12 +248,12 @@ UDoc *udoc_new(void)
 void udoc_free(UDoc *doc)
 {
     if (!doc) return;
-    for (int i = 0; i < doc->count; i++) {
-        free(doc->fields[i].key);
+    for (size_t i = 0; i < doc->count; i++) {
+        utdb__free(doc->fields[i].key);
         uval_free(&doc->fields[i].value);
     }
-    free(doc->fields);
-    free(doc);
+    utdb__free(doc->fields);
+    utdb__free(doc);
 }
 
 UDoc *udoc_clone(const UDoc *doc)
@@ -105,14 +261,24 @@ UDoc *udoc_clone(const UDoc *doc)
     if (!doc) return NULL;
     UDoc *out = udoc_new();
     out->_id = doc->_id;
-    for (int i = 0; i < doc->count; i++) {
-        UField *f = &doc->fields[i];
+    for (size_t i = 0; i < doc->count; i++) {
+        const UField *f = &doc->fields[i];
         switch (f->value.type) {
             case UTDB_NULL:   udoc_set_null(out, f->key); break;
             case UTDB_BOOL:   udoc_set_bool(out, f->key, f->value.bool_val); break;
             case UTDB_INT:    udoc_set_int(out, f->key, f->value.int_val); break;
             case UTDB_DOUBLE: udoc_set_dbl(out, f->key, f->value.dbl_val); break;
             case UTDB_STRING: udoc_set_str(out, f->key, f->value.str_val); break;
+            case UTDB_OBJECT: {
+                UDoc *child = f->value.obj_val ? udoc_clone(f->value.obj_val) : NULL;
+                udoc_set_object(out, f->key, child);
+                break;
+            }
+            case UTDB_ARRAY: {
+                UVal tmp = uval_clone(&f->value);
+                udoc_set_array(out, f->key, tmp.arr_val);
+                break;
+            }
         }
     }
     return out;
@@ -121,7 +287,7 @@ UDoc *udoc_clone(const UDoc *doc)
 static UField *udoc__find_field(const UDoc *doc, const char *key)
 {
     if (!doc || !key) return NULL;
-    for (int i = 0; i < doc->count; i++) {
+    for (size_t i = 0; i < doc->count; i++) {
         if (strcmp(doc->fields[i].key, key) == 0)
             return &doc->fields[i];
     }
@@ -135,11 +301,10 @@ static UField *udoc__ensure_field(UDoc *doc, const char *key)
         uval_free(&f->value);
         return f;
     }
-    /* Add new field */
     if (doc->count >= doc->capacity) {
         doc->capacity *= 2;
         doc->fields = (UField *)utdb__realloc(doc->fields,
-                                               sizeof(UField) * (size_t)doc->capacity);
+                                               sizeof(UField) * doc->capacity);
     }
     f = &doc->fields[doc->count++];
     f->key = utdb__strdup(key);
@@ -149,43 +314,82 @@ static UField *udoc__ensure_field(UDoc *doc, const char *key)
 
 /* Setters */
 
-void udoc_set_str(UDoc *doc, const char *key, const char *val)
+int udoc_set_str(UDoc *doc, const char *key, const char *val)
 {
-    if (!doc || !key) return;
+    if (!doc || !key) return 0;
+    if (!val) return udoc_set_null(doc, key);
     UField *f = udoc__ensure_field(doc, key);
     f->value.type = UTDB_STRING;
     f->value.str_val = utdb__strdup(val);
+    return 1;
 }
 
-void udoc_set_int(UDoc *doc, const char *key, long long val)
+int udoc_set_strn(UDoc *doc, const char *key, const char *val, size_t len)
 {
-    if (!doc || !key) return;
+    if (!doc || !key) return 0;
+    if (!val) return udoc_set_null(doc, key);
+    UField *f = udoc__ensure_field(doc, key);
+    char *buf = (char *)utdb__malloc(len + 1);
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+    f->value.type = UTDB_STRING;
+    f->value.str_val = buf;
+    return 1;
+}
+
+int udoc_set_int(UDoc *doc, const char *key, long long val)
+{
+    if (!doc || !key) return 0;
     UField *f = udoc__ensure_field(doc, key);
     f->value.type = UTDB_INT;
     f->value.int_val = val;
+    return 1;
 }
 
-void udoc_set_dbl(UDoc *doc, const char *key, double val)
+int udoc_set_dbl(UDoc *doc, const char *key, double val)
 {
-    if (!doc || !key) return;
+    if (!doc || !key) return 0;
     UField *f = udoc__ensure_field(doc, key);
     f->value.type = UTDB_DOUBLE;
     f->value.dbl_val = val;
+    return 1;
 }
 
-void udoc_set_bool(UDoc *doc, const char *key, int val)
+int udoc_set_bool(UDoc *doc, const char *key, int val)
 {
-    if (!doc || !key) return;
+    if (!doc || !key) return 0;
     UField *f = udoc__ensure_field(doc, key);
     f->value.type = UTDB_BOOL;
     f->value.bool_val = val ? 1 : 0;
+    return 1;
 }
 
-void udoc_set_null(UDoc *doc, const char *key)
+int udoc_set_null(UDoc *doc, const char *key)
 {
-    if (!doc || !key) return;
+    if (!doc || !key) return 0;
     UField *f = udoc__ensure_field(doc, key);
     f->value.type = UTDB_NULL;
+    return 1;
+}
+
+int udoc_set_object(UDoc *doc, const char *key, UDoc *owned)
+{
+    if (!doc || !key) return 0;   /* ownership stays with the caller */
+    if (!owned) return udoc_set_null(doc, key);
+    UField *f = udoc__ensure_field(doc, key);
+    f->value.type = UTDB_OBJECT;
+    f->value.obj_val = owned;
+    return 1;
+}
+
+int udoc_set_array(UDoc *doc, const char *key, UVec *owned)
+{
+    if (!doc || !key) return 0;
+    if (!owned) return udoc_set_null(doc, key);
+    UField *f = udoc__ensure_field(doc, key);
+    f->value.type = UTDB_ARRAY;
+    f->value.arr_val = owned;
+    return 1;
 }
 
 /* Getters */
@@ -230,7 +434,82 @@ UValType udoc_get_type(const UDoc *doc, const char *key)
     return UTDB_NULL;
 }
 
+int udoc_try_get_str(const UDoc *doc, const char *key, const char **out)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f || f->value.type != UTDB_STRING || !out) return 0;
+    *out = f->value.str_val;
+    return 1;
+}
+
+int udoc_try_get_int(const UDoc *doc, const char *key, long long *out)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f || f->value.type != UTDB_INT || !out) return 0;
+    *out = f->value.int_val;
+    return 1;
+}
+
+int udoc_try_get_dbl(const UDoc *doc, const char *key, double *out)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f || f->value.type != UTDB_DOUBLE || !out) return 0;
+    *out = f->value.dbl_val;
+    return 1;
+}
+
+int udoc_try_get_bool(const UDoc *doc, const char *key, int *out)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f || f->value.type != UTDB_BOOL || !out) return 0;
+    *out = f->value.bool_val;
+    return 1;
+}
+
+const char *udoc_get_str_or(const UDoc *doc, const char *key, const char *def)
+{
+    const char *s = udoc_get_str(doc, key);
+    return s ? s : def;
+}
+
+long long udoc_get_int_or(const UDoc *doc, const char *key, long long def)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f) return def;
+    if (f->value.type == UTDB_INT) return f->value.int_val;
+    if (f->value.type == UTDB_DOUBLE) return (long long)f->value.dbl_val;
+    if (f->value.type == UTDB_BOOL) return f->value.bool_val;
+    return def;
+}
+
+double udoc_get_dbl_or(const UDoc *doc, const char *key, double def)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (!f) return def;
+    if (f->value.type == UTDB_DOUBLE) return f->value.dbl_val;
+    if (f->value.type == UTDB_INT) return (double)f->value.int_val;
+    return def;
+}
+
+int udoc_get_bool_or(const UDoc *doc, const char *key, int def)
+{
+    UField *f = udoc__find_field(doc, key);
+    if (f && f->value.type == UTDB_BOOL) return f->value.bool_val;
+    return def;
+}
+
+int udoc_get_str_len(const UDoc *doc, const char *key)
+{
+    const char *s = udoc_get_str(doc, key);
+    return s ? (int)strlen(s) : -1;
+}
+
 int udoc_has(const UDoc *doc, const char *key)
+{
+    return udoc__find_field(doc, key) != NULL;
+}
+
+int udoc_contains_key(const UDoc *doc, const char *key)
 {
     return udoc__find_field(doc, key) != NULL;
 }
@@ -240,25 +519,119 @@ int udoc_id(const UDoc *doc)
     return doc ? doc->_id : -1;
 }
 
-int udoc_field_count(const UDoc *doc)
+size_t udoc_field_count(const UDoc *doc)
 {
     return doc ? doc->count : 0;
 }
 
-void udoc_remove_field(UDoc *doc, const char *key)
+int udoc_remove_field(UDoc *doc, const char *key)
 {
-    if (!doc || !key) return;
-    for (int i = 0; i < doc->count; i++) {
+    if (!doc || !key) return 0;
+    for (size_t i = 0; i < doc->count; i++) {
         if (strcmp(doc->fields[i].key, key) == 0) {
-            free(doc->fields[i].key);
+            utdb__free(doc->fields[i].key);
             uval_free(&doc->fields[i].value);
-            /* Shift remaining */
-            for (int j = i; j < doc->count - 1; j++)
+            for (size_t j = i; j + 1 < doc->count; j++)
                 doc->fields[j] = doc->fields[j + 1];
             doc->count--;
-            return;
+            return 1;
         }
     }
+    return 0;
+}
+
+int udoc_rename_field(UDoc *doc, const char *old_key, const char *new_key)
+{
+    if (!doc || !old_key || !new_key) return 0;
+    if (strcmp(old_key, new_key) == 0) return udoc_has(doc, old_key);
+    if (udoc_has(doc, new_key)) return 0;          /* refuse overwrite */
+    UField *f = udoc__find_field(doc, old_key);
+    if (!f) return 0;
+    utdb__free(f->key);
+    f->key = utdb__strdup(new_key);
+    return 1;
+}
+
+void udoc_clear(UDoc *doc)
+{
+    if (!doc) return;
+    for (size_t i = 0; i < doc->count; i++) {
+        utdb__free(doc->fields[i].key);
+        uval_free(&doc->fields[i].value);
+    }
+    doc->count = 0;
+}
+
+int udoc_reserve(UDoc *doc, size_t n_fields)
+{
+    if (!doc) return 0;
+    if (n_fields <= doc->capacity) return 1;
+    doc->capacity = n_fields;
+    doc->fields = (UField *)utdb__realloc(doc->fields,
+                                          sizeof(UField) * doc->capacity);
+    return 1;
+}
+
+const UField *udoc_field_at(const UDoc *doc, size_t index)
+{
+    if (!doc || index >= doc->count) return NULL;
+    return &doc->fields[index];
+}
+
+int udoc_equals(const UDoc *a, const UDoc *b)
+{
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->count != b->count) return 0;
+    for (size_t i = 0; i < a->count; i++) {
+        const UField *fa = &a->fields[i];
+        const UField *fb = udoc__find_field(b, fa->key);
+        if (!fb) return 0;
+        if (!uval_eq(&fa->value, &fb->value)) return 0;
+    }
+    return 1;
+}
+
+int udoc__matches(const UDoc *doc, const UDoc *query)
+{
+    if (!query || query->count == 0) return 1;
+    if (!doc) return 0;
+    for (size_t i = 0; i < query->count; i++) {
+        const UField *qf = &query->fields[i];
+        const UField *df = udoc__find_field(doc, qf->key);
+        if (!df) return 0;
+        if (!uval_eq(&df->value, &qf->value)) return 0;
+    }
+    return 1;
+}
+
+int udoc_matches(const UDoc *doc, const UDoc *query)
+{
+    return udoc__matches(doc, query);
+}
+
+/* ============================================================
+ * Collection name validation
+ * ============================================================ */
+
+#define UCOL_NAME_MAX 64
+
+static int ucol__valid_name(const char *name)
+{
+    if (!name || name[0] == '\0') return 0;
+    if (strcmp(name, "_meta") == 0) return 0;
+    size_t n = strlen(name);
+    if (n > UCOL_NAME_MAX) return 0;
+    char c0 = name[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'))
+        return 0;
+    for (size_t i = 1; i < n; i++) {
+        char c = name[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
 }
 
 /* ============================================================
@@ -282,32 +655,46 @@ static UCollection *ucol__new(const char *name, UTinyDB *db)
 static void ucol__free(UCollection *col)
 {
     if (!col) return;
-    for (int i = 0; i < col->count; i++)
+    for (size_t i = 0; i < col->count; i++)
         udoc_free(col->docs[i]);
-    free(col->docs);
-    free(col->name);
-    free(col);
+    utdb__free(col->docs);
+    utdb__free(col->name);
+    utdb__free(col);
 }
 
-static int udoc__matches(const UDoc *doc, const UDoc *query)
+static void ucol__grow(UCollection *col, size_t need)
 {
-    if (!query || query->count == 0) return 1;
-    for (int i = 0; i < query->count; i++) {
-        UField *qf = &query->fields[i];
-        UField *df = udoc__find_field(doc, qf->key);
-        if (!df) return 0;
-        if (!uval_eq(&df->value, &qf->value)) return 0;
-    }
-    return 1;
+    if (need <= col->capacity) return;
+    size_t cap = col->capacity ? col->capacity : UCOL_INIT_CAP;
+    while (cap < need) cap *= 2;
+    col->capacity = cap;
+    col->docs = (UDoc **)utdb__realloc(col->docs,
+                                       sizeof(UDoc *) * col->capacity);
 }
 
-static void ucol__grow(UCollection *col)
+/* Dirty / auto-save plumbing */
+
+void utdb__mark_dirty(UTinyDB *db)
 {
-    if (col->count >= col->capacity) {
-        col->capacity *= 2;
-        col->docs = (UDoc **)utdb__realloc(col->docs,
-                                            sizeof(UDoc *) * (size_t)col->capacity);
-    }
+    if (db) db->dirty = 1;
+}
+
+void utdb__auto_save(UTinyDB *db)
+{
+    if (!db) return;
+    db->dirty = 1;
+    if (db->auto_save && db->batch_depth == 0 && !db->read_only && db->path)
+        utinydb_save(db);
+}
+
+const char *ucol_name(const UCollection *col)
+{
+    return col ? col->name : NULL;
+}
+
+UTinyDB *ucol_database(const UCollection *col)
+{
+    return col ? (UTinyDB *)col->db : NULL;
 }
 
 /* Insert */
@@ -315,73 +702,179 @@ static void ucol__grow(UCollection *col)
 UDoc *ucol_insert(UCollection *col, const UDoc *doc)
 {
     if (!col || !doc) return NULL;
+    UCOL_LOCK(col);
     UDoc *clone = udoc_clone(doc);
     clone->_id = col->next_id++;
-    /* Set _id field in the document */
-    udoc_set_int(clone, "_id", clone->_id);
+    udoc_set_int(clone, "_id", (long long)clone->_id);
 
-    ucol__grow(col);
+    ucol__grow(col, col->count + 1);
     col->docs[col->count++] = clone;
 
     utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
     return clone;
 }
 
-int ucol_insert_many(UCollection *col, const UDoc **docs, int count)
+int ucol_insert_many(UCollection *col, const UDoc **docs, size_t count)
 {
     if (!col || !docs) return 0;
-    int inserted = 0;
-    for (int i = 0; i < count; i++) {
-        if (ucol_insert(col, docs[i]))
-            inserted++;
+    UCOL_LOCK(col);
+    /* Preallocate for the whole batch (item: préallouer dans insert_many) */
+    ucol__grow(col, col->count + count);
+    /* Suppress per-doc auto-save: one save at the end (item: ne pas sauver
+     * après chaque insert dans insert_many). */
+    UTinyDB *db = (UTinyDB *)col->db;
+    int saved_auto = 0;
+    if (db && db->auto_save && db->batch_depth == 0 && !db->read_only) {
+        db->batch_depth++;
+        saved_auto = 1;
     }
-    return inserted;
+    size_t inserted = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!docs[i]) continue;   /* partial insert: skip invalid entries */
+        UDoc *clone = udoc_clone(docs[i]);
+        clone->_id = col->next_id++;
+        udoc_set_int(clone, "_id", (long long)clone->_id);
+        ucol__grow(col, col->count + 1);
+        col->docs[col->count++] = clone;
+        inserted++;
+    }
+    if (saved_auto) {
+        db->batch_depth--;
+        if (db->dirty && !db->read_only && db->path)
+            utinydb_save(db);
+    } else {
+        utdb__auto_save(db);
+    }
+    UCOL_UNLOCK(col);
+    return (int)inserted;
 }
 
 /* Find */
 
-UDoc *ucol_get(UCollection *col, int id)
+UDoc *ucol_get(const UCollection *col, int id)
 {
     if (!col) return NULL;
-    for (int i = 0; i < col->count; i++) {
-        if (col->docs[i]->_id == id)
-            return col->docs[i];
+    UCOL_LOCK(col);
+    UDoc *found = NULL;
+    for (size_t i = 0; i < col->count; i++) {
+        if (col->docs[i]->_id == id) {
+            found = col->docs[i];
+            break;
+        }
     }
-    return NULL;
+    UCOL_UNLOCK(col);
+    return found;
 }
 
-UDoc *ucol_find_one(UCollection *col, const UDoc *query)
+const UDoc *ucol_get_const(const UCollection *col, int id)
+{
+    return ucol_get(col, id);
+}
+
+int ucol_exists_id(const UCollection *col, int id)
+{
+    return ucol_get(col, id) != NULL;   /* ucol_get locks */
+}
+
+int ucol_next_id(const UCollection *col)
+{
+    if (!col) return 0;
+    UCOL_LOCK(col);
+    int n = col->next_id;
+    UCOL_UNLOCK(col);
+    return n;
+}
+
+UDoc *ucol_first(const UCollection *col)
 {
     if (!col) return NULL;
-    for (int i = 0; i < col->count; i++) {
-        if (udoc__matches(col->docs[i], query))
-            return col->docs[i];
-    }
-    return NULL;
+    UCOL_LOCK(col);
+    UDoc *d = col->count > 0 ? col->docs[0] : NULL;
+    UCOL_UNLOCK(col);
+    return d;
 }
 
-UVec *ucol_find(UCollection *col, const UDoc *query)
+UDoc *ucol_last(const UCollection *col)
+{
+    if (!col) return NULL;
+    UCOL_LOCK(col);
+    UDoc *d = col->count > 0 ? col->docs[col->count - 1] : NULL;
+    UCOL_UNLOCK(col);
+    return d;
+}
+
+UDoc *ucol_find_one(const UCollection *col, const UDoc *query)
+{
+    if (!col) return NULL;
+    UCOL_LOCK(col);
+    UDoc *found = NULL;
+    for (size_t i = 0; i < col->count; i++) {
+        if (udoc__matches(col->docs[i], query)) {
+            found = col->docs[i];
+            break;
+        }
+    }
+    UCOL_UNLOCK(col);
+    return found;
+}
+
+UVec *ucol_find(const UCollection *col, const UDoc *query)
 {
     UVec *results = uvec_new(sizeof(UDoc *));
     if (!col) return results;
-    for (int i = 0; i < col->count; i++) {
+    UCOL_LOCK(col);
+    for (size_t i = 0; i < col->count; i++) {
         if (udoc__matches(col->docs[i], query))
             uvec_add(results, &col->docs[i]);
     }
+    UCOL_UNLOCK(col);
     return results;
 }
 
-UVec *ucol_find_all(UCollection *col)
+UVec *ucol_find_all(const UCollection *col)
 {
     return ucol_find(col, NULL);
 }
 
-int ucol_count(UCollection *col)
+UVec *ucol_find_clone(const UCollection *col, const UDoc *query)
 {
-    return col ? col->count : 0;
+    UVec *results = uvec_new(sizeof(UDoc *));
+    if (!col) return results;
+    UCOL_LOCK(col);
+    for (size_t i = 0; i < col->count; i++) {
+        if (udoc__matches(col->docs[i], query)) {
+            UDoc *c = udoc_clone(col->docs[i]);
+            uvec_add(results, &c);
+        }
+    }
+    UCOL_UNLOCK(col);
+    return results;
 }
 
-int ucol_exists(UCollection *col, const UDoc *query)
+void uvec_free_clone(UVec *docs)
+{
+    if (!docs) return;
+    for (int i = 0; i < uvec_size(docs); i++)
+        udoc_free(*(UDoc **)uvec_get(docs, i));
+    uvec_free(docs);
+}
+
+size_t ucol_count(const UCollection *col)
+{
+    if (!col) return 0;
+    UCOL_LOCK(col);
+    size_t n = col->count;
+    UCOL_UNLOCK(col);
+    return n;
+}
+
+int ucol_is_empty(const UCollection *col)
+{
+    return ucol_count(col) == 0;
+}
+
+int ucol_exists(const UCollection *col, const UDoc *query)
 {
     return ucol_find_one(col, query) != NULL;
 }
@@ -390,42 +883,65 @@ int ucol_exists(UCollection *col, const UDoc *query)
 
 static void udoc__merge(UDoc *target, const UDoc *data)
 {
-    for (int i = 0; i < data->count; i++) {
-        UField *f = &data->fields[i];
-        /* Skip _id — don't overwrite */
-        if (strcmp(f->key, "_id") == 0) continue;
-        switch (f->value.type) {
-            case UTDB_NULL:   udoc_set_null(target, f->key); break;
-            case UTDB_BOOL:   udoc_set_bool(target, f->key, f->value.bool_val); break;
-            case UTDB_INT:    udoc_set_int(target, f->key, f->value.int_val); break;
-            case UTDB_DOUBLE: udoc_set_dbl(target, f->key, f->value.dbl_val); break;
-            case UTDB_STRING: udoc_set_str(target, f->key, f->value.str_val); break;
-        }
+    for (size_t i = 0; i < data->count; i++) {
+        const UField *f = &data->fields[i];
+        if (strcmp(f->key, "_id") == 0) continue;   /* _id is immutable */
+        UField *tf = udoc__ensure_field(target, f->key);
+        tf->value = uval_clone(&f->value);
     }
 }
 
 int ucol_update(UCollection *col, const UDoc *query, const UDoc *data)
 {
-    if (!col || !data) return 0;
+    if (!col || !data) {
+        if (col && col->db) ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_NULL;
+        return 0;
+    }
+    UCOL_LOCK(col);
     int updated = 0;
-    for (int i = 0; i < col->count; i++) {
+    for (size_t i = 0; i < col->count; i++) {
         if (udoc__matches(col->docs[i], query)) {
             udoc__merge(col->docs[i], data);
             updated++;
         }
     }
     if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
     return updated;
 }
 
 int ucol_update_by_id(UCollection *col, int id, const UDoc *data)
 {
-    if (!col || !data) return 0;
+    if (!col || !data) {
+        if (col && col->db) ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_NULL;
+        return -1;
+    }
+    UCOL_LOCK(col);
     UDoc *doc = ucol_get(col, id);
-    if (!doc) return 0;
+    if (!doc) {
+        UCOL_UNLOCK(col);
+        return 0;
+    }
     udoc__merge(doc, data);
     utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
     return 1;
+}
+
+int ucol_update_where(UCollection *col, const UQuery *q, const UDoc *data)
+{
+    if (!col || !data) return 0;
+    UCOL_LOCK(col);
+    int updated = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        if (uq_matches(q, col->docs[i])) {
+            udoc__merge(col->docs[i], data);
+            updated++;
+        }
+    }
+    if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
+    return updated;
 }
 
 /* Delete */
@@ -433,12 +949,13 @@ int ucol_update_by_id(UCollection *col, int id, const UDoc *data)
 int ucol_delete(UCollection *col, const UDoc *query)
 {
     if (!col) return 0;
+    UCOL_LOCK(col);
     int deleted = 0;
-    int i = 0;
+    size_t i = 0;
     while (i < col->count) {
         if (udoc__matches(col->docs[i], query)) {
             udoc_free(col->docs[i]);
-            for (int j = i; j < col->count - 1; j++)
+            for (size_t j = i; j + 1 < col->count; j++)
                 col->docs[j] = col->docs[j + 1];
             col->count--;
             deleted++;
@@ -447,117 +964,402 @@ int ucol_delete(UCollection *col, const UDoc *query)
         }
     }
     if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
+    return deleted;
+}
+
+int ucol_delete_where(UCollection *col, const UQuery *q)
+{
+    if (!col) return 0;
+    UCOL_LOCK(col);
+    int deleted = 0;
+    size_t i = 0;
+    while (i < col->count) {
+        if (uq_matches(q, col->docs[i])) {
+            udoc_free(col->docs[i]);
+            for (size_t j = i; j + 1 < col->count; j++)
+                col->docs[j] = col->docs[j + 1];
+            col->count--;
+            deleted++;
+        } else {
+            i++;
+        }
+    }
+    if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+    UCOL_UNLOCK(col);
     return deleted;
 }
 
 int ucol_delete_by_id(UCollection *col, int id)
 {
-    if (!col) return 0;
-    for (int i = 0; i < col->count; i++) {
+    if (!col) return -1;
+    UCOL_LOCK(col);
+    for (size_t i = 0; i < col->count; i++) {
         if (col->docs[i]->_id == id) {
             udoc_free(col->docs[i]);
-            for (int j = i; j < col->count - 1; j++)
+            for (size_t j = i; j + 1 < col->count; j++)
                 col->docs[j] = col->docs[j + 1];
             col->count--;
             utdb__auto_save((UTinyDB *)col->db);
+            UCOL_UNLOCK(col);
             return 1;
         }
     }
+    UCOL_UNLOCK(col);
     return 0;
 }
 
-void ucol_clear(UCollection *col)
+int ucol_clear(UCollection *col)
 {
-    if (!col) return;
-    for (int i = 0; i < col->count; i++)
+    if (!col) return 0;
+    UCOL_LOCK(col);
+    if (col->count == 0) {
+        UCOL_UNLOCK(col);
+        return 0;
+    }
+    for (size_t i = 0; i < col->count; i++)
         udoc_free(col->docs[i]);
     col->count = 0;
     utdb__auto_save((UTinyDB *)col->db);
-}
-
-/* Aggregations */
-
-long long ucol_min_int(UCollection *col, const char *field)
-{
-    if (!col || col->count == 0) return 0;
-    long long min_val = 0;
-    int found = 0;
-    for (int i = 0; i < col->count; i++) {
-        if (udoc_has(col->docs[i], field)) {
-            long long v = udoc_get_int(col->docs[i], field);
-            if (!found || v < min_val) { min_val = v; found = 1; }
-        }
-    }
-    return min_val;
-}
-
-long long ucol_max_int(UCollection *col, const char *field)
-{
-    if (!col || col->count == 0) return 0;
-    long long max_val = 0;
-    int found = 0;
-    for (int i = 0; i < col->count; i++) {
-        if (udoc_has(col->docs[i], field)) {
-            long long v = udoc_get_int(col->docs[i], field);
-            if (!found || v > max_val) { max_val = v; found = 1; }
-        }
-    }
-    return max_val;
-}
-
-double ucol_avg(UCollection *col, const char *field)
-{
-    if (!col || col->count == 0) return 0.0;
-    double sum = 0.0;
-    int n = 0;
-    for (int i = 0; i < col->count; i++) {
-        if (udoc_has(col->docs[i], field)) {
-            UValType t = udoc_get_type(col->docs[i], field);
-            if (t == UTDB_INT || t == UTDB_DOUBLE) {
-                sum += udoc_get_dbl(col->docs[i], field);
-                n++;
-            }
-        }
-    }
-    return n > 0 ? sum / n : 0.0;
-}
-
-long long ucol_sum_int(UCollection *col, const char *field)
-{
-    if (!col) return 0;
-    long long sum = 0;
-    for (int i = 0; i < col->count; i++) {
-        if (udoc_has(col->docs[i], field))
-            sum += udoc_get_int(col->docs[i], field);
-    }
-    return sum;
+    UCOL_UNLOCK(col);
+    return 1;
 }
 
 /* ============================================================
- * UTinyDB — Database
+ * Aggregations
  * ============================================================ */
+
+static int ucol__numeric_at(const UCollection *col, size_t i, const char *field,
+                            double *out)
+{
+    UField *f = udoc__find_field(col->docs[i], field);
+    if (!f) return 0;
+    if (f->value.type == UTDB_INT) { *out = (double)f->value.int_val; return 1; }
+    if (f->value.type == UTDB_DOUBLE) { *out = f->value.dbl_val; return 1; }
+    return 0;   /* missing or non-numeric: skipped */
+}
+
+int ucol_min_int_out(const UCollection *col, const char *field, long long *out)
+{
+    if (!col || !field || !out) return 0;
+    UCOL_LOCK(col);
+    *out = 0;
+    int found = 0;
+    long long best = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        double d;
+        if (!ucol__numeric_at(col, i, field, &d)) continue;
+        long long v = (long long)d;
+        if (!found || v < best) { best = v; found = 1; }
+    }
+    *out = best;
+    UCOL_UNLOCK(col);
+    return found;
+}
+
+int ucol_max_int_out(const UCollection *col, const char *field, long long *out)
+{
+    if (!col || !field || !out) return 0;
+    UCOL_LOCK(col);
+    *out = 0;
+    int found = 0;
+    long long best = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        double d;
+        if (!ucol__numeric_at(col, i, field, &d)) continue;
+        long long v = (long long)d;
+        if (!found || v > best) { best = v; found = 1; }
+    }
+    *out = best;
+    UCOL_UNLOCK(col);
+    return found;
+}
+
+int ucol_sum_int_out(const UCollection *col, const char *field, long long *out)
+{
+    if (!col || !field || !out) return 0;
+    UCOL_LOCK(col);
+    *out = 0;
+    int found = 0;
+    long long sum = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        double d;
+        if (!ucol__numeric_at(col, i, field, &d)) continue;
+        sum += (long long)d;
+        found = 1;
+    }
+    *out = sum;
+    UCOL_UNLOCK(col);
+    return found;
+}
+
+int ucol_avg_out(const UCollection *col, const char *field, double *out)
+{
+    if (!col || !field || !out) return 0;
+    UCOL_LOCK(col);
+    *out = 0.0;
+    double sum = 0.0;
+    int n = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        double d;
+        if (!ucol__numeric_at(col, i, field, &d)) continue;
+        sum += d;
+        n++;
+    }
+    *out = n > 0 ? sum / n : 0.0;
+    UCOL_UNLOCK(col);
+    return n > 0;
+}
+
+long long ucol_min_int(const UCollection *col, const char *field)
+{
+    long long v = 0;
+    ucol_min_int_out(col, field, &v);
+    return v;
+}
+
+long long ucol_max_int(const UCollection *col, const char *field)
+{
+    long long v = 0;
+    ucol_max_int_out(col, field, &v);
+    return v;
+}
+
+double ucol_avg(const UCollection *col, const char *field)
+{
+    double v = 0.0;
+    ucol_avg_out(col, field, &v);
+    return v;
+}
+
+long long ucol_sum_int(const UCollection *col, const char *field)
+{
+    long long v = 0;
+    ucol_sum_int_out(col, field, &v);
+    return v;
+}
+
+size_t ucol_count_field(const UCollection *col, const char *field)
+{
+    if (!col || !field) return 0;
+    UCOL_LOCK(col);
+    size_t n = 0;
+    for (size_t i = 0; i < col->count; i++) {
+        if (udoc_has(col->docs[i], field)) n++;
+    }
+    UCOL_UNLOCK(col);
+    return n;
+}
+
+/* ============================================================
+ * UVec helpers (non-macro iteration)
+ * ============================================================ */
+
+size_t uvec_count(const UVec *results)
+{
+    return results ? (size_t)uvec_size(results) : 0;
+}
+
+UDoc *uvec_get_doc(const UVec *results, size_t i)
+{
+    if (!results || (int)i >= uvec_size(results)) return NULL;
+    return *(UDoc **)uvec_get(results, (int)i);
+}
+
+/* ============================================================
+ * Errors / version
+ * ============================================================ */
+
+const char *utinydb_strerror(int code)
+{
+    switch (code) {
+        case UTINYDB_OK:           return "success";
+        case UTINYDB_ERR_NULL:     return "NULL argument";
+        case UTINYDB_ERR_IO:       return "I/O error (permission denied, disk full, or cannot create file)";
+        case UTINYDB_ERR_JSON:     return "malformed JSON";
+        case UTINYDB_ERR_INVALID:  return "invalid data (bad _id, wrong type, or reserved name)";
+        case UTINYDB_ERR_VERSION:  return "file format version not supported by this build";
+        case UTINYDB_ERR_MEMORY:   return "out of memory";
+        case UTINYDB_ERR_READONLY: return "database opened read-only";
+        default:                   return "unknown error";
+    }
+}
+
+const char *utinydb_version(void)
+{
+    return UTINYDB_VERSION_STRING;
+}
+
+int utinydb_last_error(const UTinyDB *db)
+{
+    return db ? db->last_error : UTINYDB_ERR_NULL;
+}
+
+void utinydb_clear_error(UTinyDB *db)
+{
+    if (db) db->last_error = UTINYDB_OK;
+}
+
+/* ============================================================
+ * Atomic file write — tmp file + flush/fsync + rename.
+ * A crash during save can never leave a truncated JSON file.
+ * ============================================================
+ */
+
+static int utdb__write_atomic(const char *path, const char *content,
+                              int backup)
+{
+    if (!path || !content) return 0;
+
+    /* Optional backup of the previous file (path.bak) */
+    if (backup && uio_exists(path)) {
+        char *bak = (char *)malloc(strlen(path) + 5);
+        if (bak) {
+            memcpy(bak, path, strlen(path));
+            memcpy(bak + strlen(path), ".bak", 5);
+            uio_copy(path, bak);   /* best effort — failure is not fatal */
+            free(bak);
+        }
+    }
+
+    size_t plen = strlen(path);
+    char *tmp = (char *)malloc(plen + 5);
+    if (!tmp) return 0;
+    memcpy(tmp, path, plen);
+    memcpy(tmp + plen, ".tmp", 5); /* includes the NUL */
+
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        free(tmp);
+        return 0;
+    }
+    size_t len = strlen(content);
+    int ok = 1;
+    if (fwrite(content, 1, len, f) != len) ok = 0;
+    if (ok && fflush(f) != 0) ok = 0;
+    if (ok) {
+#ifdef _WIN32
+        if (_commit(_fileno(f)) != 0) ok = 0;
+#else
+        if (fsync(fileno(f)) != 0) ok = 0;
+#endif
+    }
+    if (fclose(f) != 0) ok = 0;
+    if (ok) {
+#ifdef _WIN32
+        remove(path); /* rename() cannot overwrite on Windows */
+#endif
+        if (rename(tmp, path) != 0) ok = 0;
+    }
+    if (!ok) remove(tmp);
+    free(tmp);
+    return ok;
+}
+
+static void utdb__clear_collections(UTinyDB *db)
+{
+    for (size_t i = 0; i < db->col_count; i++)
+        ucol__free(db->collections[i]);
+    db->col_count = 0;
+}
 
 #define UDB_INIT_CAP 4
 
-UTinyDB *utinydb_open_opts(const char *path, int pretty, int auto_save)
+void utinydb_options_default(UTinyDBOptions *opts)
 {
+    if (!opts) return;
+    opts->pretty = 1;
+    opts->auto_save = 1;
+    opts->backup_on_save = 0;
+    opts->read_only = 0;
+    opts->max_file_bytes = UTINYDB_DEFAULT_MAX_FILE_BYTES;
+}
+
+UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
+{
+    UTinyDBOptions def;
+    if (!opts) {
+        utinydb_options_default(&def);
+        opts = &def;
+    }
+
     UTinyDB *db = (UTinyDB *)utdb__malloc(sizeof(UTinyDB));
     db->path = path ? utdb__strdup(path) : NULL;
-    db->collections = (UCollection **)utdb__malloc(sizeof(UCollection *) * UDB_INIT_CAP);
+    db->collections = (UCollection **)utdb__malloc(
+        sizeof(UCollection *) * UDB_INIT_CAP);
     db->col_count = 0;
     db->col_capacity = UDB_INIT_CAP;
-    db->auto_save = auto_save;
-    db->pretty = pretty;
+    db->auto_save = opts->auto_save;
+    db->pretty = opts->pretty;
+    db->backup_on_save = opts->backup_on_save;
+    db->read_only = opts->read_only;
+    db->dirty = 0;
+    db->batch_depth = 0;
+    db->max_file_bytes = opts->max_file_bytes > 0
+        ? opts->max_file_bytes : UTINYDB_DEFAULT_MAX_FILE_BYTES;
+    db->last_error = UTINYDB_OK;
+#ifdef UTINYDB_THREAD_SAFE
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&db->mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+#endif
 
-    /* Load from file if exists */
+    /* Load from file if it exists. A missing file yields an empty database;
+       an existing but unreadable/invalid file fails open (returns NULL). */
     if (path && uio_exists(path) && uio_is_file(path)) {
-        char *json = uio_read(path);
-        if (json) {
-            utinydb__json_parse(db, json);
-            free(json);
+        /* Size guard (never read absurd files) */
+        long long fsz = (long long)uio_filesize(path);
+        if (fsz > db->max_file_bytes) {
+            db->last_error = UTINYDB_ERR_IO;
+            utdb__clear_collections(db);
+#ifdef UTINYDB_THREAD_SAFE
+            pthread_mutex_destroy(&db->mutex);
+#endif
+            utdb__free(db->collections);
+            utdb__free(db->path);
+            utdb__free(db);
+            return NULL;
         }
+        char *json = uio_read(path);
+        if (!json) {
+            db->last_error = UTINYDB_ERR_IO;
+            utdb__clear_collections(db);
+#ifdef UTINYDB_THREAD_SAFE
+            pthread_mutex_destroy(&db->mutex);
+#endif
+            utdb__free(db->collections);
+            utdb__free(db->path);
+            utdb__free(db);
+            return NULL;
+        }
+        if (json[0] != '\0') {
+            if (!utinydb__json_parse(db, json)) {
+                free(json);   /* uio buffer: libc free */   /* uio buffer: libc free, not the hook */
+                utdb__clear_collections(db);
+#ifdef UTINYDB_THREAD_SAFE
+                pthread_mutex_destroy(&db->mutex);
+#endif
+                utdb__free(db->collections);
+                utdb__free(db->path);
+                utdb__free(db);
+                return NULL;
+            }
+        }
+        free(json);   /* uio buffer: libc free */
+        db->dirty = 0;   /* loading is not a mutation */
     }
     return db;
+}
+
+UTinyDB *utinydb_open_opts(const char *path, int pretty, int auto_save)
+{
+    UTinyDBOptions o;
+    utinydb_options_default(&o);
+    o.pretty = pretty;
+    o.auto_save = auto_save;
+    return utinydb_open_full(path, &o);
 }
 
 UTinyDB *utinydb_open(const char *path)
@@ -570,88 +1372,301 @@ UTinyDB *utinydb_memory(void)
     return utinydb_open_opts(NULL, 1, 0);
 }
 
-void utinydb_close(UTinyDB *db)
+int utinydb_close(UTinyDB *db)
 {
-    if (!db) return;
-    if (db->path)
-        utinydb_save(db);
-    for (int i = 0; i < db->col_count; i++)
-        ucol__free(db->collections[i]);
-    free(db->collections);
-    free(db->path);
-    free(db);
+    if (!db) return 1;
+    int ok = 1;
+    utdb__lock(db);
+    if (db->path && db->dirty && !db->read_only)
+        ok = utinydb_save(db);
+    utdb__clear_collections(db);
+    utdb__unlock(db);
+#ifdef UTINYDB_THREAD_SAFE
+    pthread_mutex_destroy(&db->mutex);
+#endif
+    utdb__free(db->collections);
+    utdb__free(db->path);
+    utdb__free(db);
+    return ok;
 }
 
-void utinydb_save(UTinyDB *db)
+int utinydb_save(UTinyDB *db)
 {
-    if (!db || !db->path) return;
+    if (!db) return 0;
+    utdb__lock(db);
+    if (db->read_only) {
+        db->last_error = UTINYDB_ERR_READONLY;
+        utdb__unlock(db);
+        return 0;
+    }
+    if (!db->path) {
+        /* in-memory database: nothing to persist — not an error */
+        db->last_error = UTINYDB_OK;
+        db->dirty = 0;
+        utdb__unlock(db);
+        return 1;
+    }
     char *json = utinydb__json_write(db, db->pretty);
-    if (json) {
-        uio_write(db->path, json);
-        free(json);
+    if (!json) {
+        db->last_error = UTINYDB_ERR_MEMORY;
+        utdb__unlock(db);
+        return 0;
     }
+    int ok = utdb__write_atomic(db->path, json, db->backup_on_save);
+    utdb__free(json);
+    db->last_error = ok ? UTINYDB_OK : UTINYDB_ERR_IO;
+    if (ok) db->dirty = 0;
+    utdb__unlock(db);
+    return ok;
 }
 
-void utinydb_reload(UTinyDB *db)
+int utinydb_reload(UTinyDB *db)
 {
-    if (!db || !db->path) return;
-    /* Free existing collections */
-    for (int i = 0; i < db->col_count; i++)
-        ucol__free(db->collections[i]);
-    db->col_count = 0;
-
-    char *json = uio_read(db->path);
-    if (json) {
-        utinydb__json_parse(db, json);
-        free(json);
+    if (!db) return 0;
+    utdb__lock(db);
+    utdb__clear_collections(db);
+    if (!db->path) {
+        db->last_error = UTINYDB_OK;
+        db->dirty = 0;
+        utdb__unlock(db);
+        return 1;
     }
+    if (!uio_exists(db->path)) {
+        /* no file → empty database (documented) */
+        db->last_error = UTINYDB_OK;
+        db->dirty = 0;
+        utdb__unlock(db);
+        return 1;
+    }
+    char *json = uio_read(db->path);
+    if (!json) {
+        db->last_error = UTINYDB_ERR_IO;
+        utdb__unlock(db);
+        return 0;
+    }
+    int ok = utinydb__json_parse(db, json);
+    free(json);   /* uio buffer: libc free */
+    if (!ok) {
+        /* predictable state on failure: empty database + error code */
+        utdb__clear_collections(db);
+        utdb__unlock(db);
+        return 0; /* last_error set by the parser */
+    }
+    db->last_error = UTINYDB_OK;
+    db->dirty = 0;
+    utdb__unlock(db);
+    return 1;
 }
 
 int utinydb_export(UTinyDB *db, const char *path)
 {
-    if (!db || !path) return 0;
+    /* Export NEVER changes utinydb_path() — documented. */
+    if (!db) return 0;
+    if (!path) {
+        db->last_error = UTINYDB_ERR_NULL;
+        return 0;
+    }
+    if (db->read_only) {
+        db->last_error = UTINYDB_ERR_READONLY;
+        return 0;
+    }
+    utdb__lock(db);
     char *json = utinydb__json_write(db, db->pretty);
-    if (!json) return 0;
-    int ok = uio_write(path, json);
-    free(json);
+    if (!json) {
+        db->last_error = UTINYDB_ERR_MEMORY;
+        utdb__unlock(db);
+        return 0;
+    }
+    int ok = utdb__write_atomic(path, json, db->backup_on_save);
+    utdb__free(json);
+    db->last_error = ok ? UTINYDB_OK : UTINYDB_ERR_IO;
+    utdb__unlock(db);
     return ok;
 }
 
+int utinydb_save_as(UTinyDB *db, const char *path)
+{
+    if (!db) return 0;
+    if (!path) {
+        db->last_error = UTINYDB_ERR_NULL;
+        return 0;
+    }
+    if (db->read_only) {
+        db->last_error = UTINYDB_ERR_READONLY;
+        return 0;
+    }
+    utdb__lock(db);
+    char *json = utinydb__json_write(db, db->pretty);
+    if (!json) {
+        db->last_error = UTINYDB_ERR_MEMORY;
+        utdb__unlock(db);
+        return 0;
+    }
+    int ok = utdb__write_atomic(path, json, db->backup_on_save);
+    utdb__free(json);
+    if (ok) {
+        /* switch the current path only on success */
+        utdb__free(db->path);
+        db->path = utdb__strdup(path);
+        db->dirty = 0;
+        db->last_error = UTINYDB_OK;
+    } else {
+        db->last_error = UTINYDB_ERR_IO;
+    }
+    utdb__unlock(db);
+    return ok;
+}
+
+const char *utinydb_path(const UTinyDB *db)
+{
+    return db ? db->path : NULL;
+}
+
+int utinydb_is_memory(const UTinyDB *db)
+{
+    return !db || db->path == NULL;
+}
+
+int utinydb_is_dirty(const UTinyDB *db)
+{
+    return db ? db->dirty : 0;
+}
+
+void utinydb_begin_batch(UTinyDB *db)
+{
+    if (!db) return;
+    utdb__lock(db);
+    db->batch_depth++;
+    utdb__unlock(db);
+}
+
+int utinydb_end_batch(UTinyDB *db)
+{
+    if (!db) return 0;
+    utdb__lock(db);
+    if (db->batch_depth > 0) db->batch_depth--;
+    int ok = 1;
+    if (db->batch_depth == 0 && db->dirty && db->auto_save &&
+        !db->read_only && db->path)
+        ok = utinydb_save(db);
+    utdb__unlock(db);
+    return ok;
+}
+
+/* ============================================================
+ * Collection access on the database
+ * ============================================================ */
+
 UCollection *utinydb_collection(UTinyDB *db, const char *name)
 {
-    if (!db || !name) return NULL;
-    /* Search existing */
-    for (int i = 0; i < db->col_count; i++) {
-        if (strcmp(db->collections[i]->name, name) == 0)
-            return db->collections[i];
+    if (!db) return NULL;
+    utdb__lock(db);
+    if (!ucol__valid_name(name)) {
+        db->last_error = UTINYDB_ERR_INVALID;
+        utdb__unlock(db);
+        return NULL;
     }
-    /* Create new */
+    for (size_t i = 0; i < db->col_count; i++) {
+        if (strcmp(db->collections[i]->name, name) == 0) {
+            utdb__unlock(db);
+            return db->collections[i];
+        }
+    }
     if (db->col_count >= db->col_capacity) {
         db->col_capacity *= 2;
         db->collections = (UCollection **)utdb__realloc(
-            db->collections, sizeof(UCollection *) * (size_t)db->col_capacity);
+            db->collections, sizeof(UCollection *) * db->col_capacity);
     }
     UCollection *col = ucol__new(name, db);
     db->collections[db->col_count++] = col;
+    utdb__mark_dirty(db);   /* new collection must survive close() */
+    utdb__unlock(db);
     return col;
 }
 
-void utinydb_drop(UTinyDB *db, const char *name)
+UCollection *utinydb_get_collection(const UTinyDB *db, const char *name)
 {
-    if (!db || !name) return;
-    for (int i = 0; i < db->col_count; i++) {
+    if (!db || !name) return NULL;
+    utdb__lock((UTinyDB *)(uintptr_t)db);   /* const cast: lock is not a logical mutation */
+    UCollection *found = NULL;
+    for (size_t i = 0; i < db->col_count; i++) {
+        if (strcmp(db->collections[i]->name, name) == 0) {
+            found = db->collections[i];
+            break;
+        }
+    }
+    utdb__unlock((UTinyDB *)(uintptr_t)db);
+    return found;
+}
+
+int utinydb_has_collection(const UTinyDB *db, const char *name)
+{
+    return utinydb_get_collection(db, name) != NULL;
+}
+
+int utinydb_collection_names(const UTinyDB *db, const char **out, int max)
+{
+    if (!db || !out || max <= 0) return 0;
+    utdb__lock((UTinyDB *)(uintptr_t)db);
+    int n = 0;
+    for (size_t i = 0; i < db->col_count && n < max; i++)
+        out[n++] = db->collections[i]->name;
+    utdb__unlock((UTinyDB *)(uintptr_t)db);
+    return n;
+}
+
+int utinydb_drop(UTinyDB *db, const char *name)
+{
+    if (!db) return 0;
+    if (!name) {
+        db->last_error = UTINYDB_ERR_NULL;
+        return 0;
+    }
+    utdb__lock(db);
+    for (size_t i = 0; i < db->col_count; i++) {
         if (strcmp(db->collections[i]->name, name) == 0) {
             ucol__free(db->collections[i]);
-            for (int j = i; j < db->col_count - 1; j++)
+            for (size_t j = i; j + 1 < db->col_count; j++)
                 db->collections[j] = db->collections[j + 1];
             db->col_count--;
             utdb__auto_save(db);
-            return;
+            utdb__unlock(db);
+            return 1; /* existed */
         }
     }
+    utdb__unlock(db);
+    return 0; /* did not exist — not an error */
 }
 
-int utinydb_collection_count(UTinyDB *db)
+size_t utinydb_collection_count(const UTinyDB *db)
 {
-    return db ? db->col_count : 0;
+    if (!db) return 0;
+    utdb__lock((UTinyDB *)(uintptr_t)db);
+    size_t n = db->col_count;
+    utdb__unlock((UTinyDB *)(uintptr_t)db);
+    return n;
+}
+
+/* ============================================================
+ * File validation (without opening a database)
+ * ============================================================ */
+
+UTinyDBErr utinydb_validate_file(const char *path)
+{
+    if (!path) return UTINYDB_ERR_NULL;
+    if (!uio_exists(path)) return UTINYDB_OK;      /* missing = valid (empty) */
+    if (!uio_is_file(path)) return UTINYDB_ERR_IO;
+    char *json = uio_read(path);
+    if (!json) return UTINYDB_ERR_IO;
+    if (json[0] == '\0') {
+        free(json);   /* uio buffer: libc free */
+        return UTINYDB_OK;
+    }
+    UTinyDB *db = utinydb_memory();   /* scratch container for the parser */
+    if (!db) { free(json);   /* uio buffer: libc free */ return UTINYDB_ERR_MEMORY; }
+    int ok = utinydb__json_parse(db, json);
+    UTinyDBErr err = ok ? UTINYDB_OK : (UTinyDBErr)db->last_error;
+    utinydb_close(db);
+    free(json);   /* uio buffer: libc free */
+    return err;
 }
