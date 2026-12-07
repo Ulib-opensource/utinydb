@@ -4,9 +4,9 @@ Lightweight JSON document database in C. Zero external dependencies beyond the U
 
 ## Dependencies
 
-- [UList](https://github.com/jojo8356/ulist) — Dynamic arrays, string lists
-- [UIO](https://github.com/jojo8356/uio) — File I/O
-- [uprintf](https://github.com/jojo8356/uprintf) — Portable safe printf
+- [UList](https://github.com/Ulib-opensource/ulist) — Dynamic arrays, string lists
+- [UIO](https://github.com/Ulib-opensource/uio) — File I/O
+- [uprintf](https://github.com/Ulib-opensource/uprintf) — Portable safe printf
 
 ## Quick Start
 

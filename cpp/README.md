@@ -4,7 +4,7 @@ Lightweight JSON document database in C++17. Single external dependency.
 
 ## Dependencies
 
-- [Prism](https://github.com/jojo8356/prism) — Universal print for C++ (header-only)
+- [Prism](https://github.com/Ulib-opensource/prism) — Universal print for C++ (header-only)
 
 ## Quick Start
 

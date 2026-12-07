@@ -14,12 +14,12 @@ OBJDIR   = $(BUILDDIR)/obj
 EXDIR    = examples
 
 # Dependencies — adjust paths to your local setup
-ULIST_INC  = ../ulist/include
-ULIST_SRC  = ../ulist/src
-UIO_INC    = ../uio
-UIO_SRC    = ../uio
-UPRINTF_INC = ../uprintf/include
-UPRINTF_SRC = ../uprintf/src
+ULIST_INC = ../../ulist/include
+ULIST_SRC = ../../ulist/src
+UIO_INC = ../../uio
+UIO_SRC = ../../uio
+UPRINTF_INC = ../../uprintf/include
+UPRINTF_SRC = ../../uprintf/src
 
 # Sources
 SRCS     = $(wildcard $(SRCDIR)/*.c)

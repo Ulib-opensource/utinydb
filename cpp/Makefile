@@ -14,7 +14,7 @@ OBJDIR   = $(BUILDDIR)/obj
 EXDIR    = examples
 
 # Dependencies — adjust paths to your local setup
-PRISM_INC = ../prism/include
+PRISM_INC = ../../prism/include
 
 # Sources
 SRCS     = $(wildcard $(SRCDIR)/*.cpp)

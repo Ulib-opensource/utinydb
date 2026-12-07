@@ -14,3 +14,9 @@ env/
 *.json.bak
 *.json.tmp
 .DS_Store
+
+# Artefacts de build C / C++
+c/build/
+cpp/build/
+*.o
+*.a
