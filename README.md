@@ -1,6 +1,6 @@
 # UTinyDB
 
-**Universal TinyDB** — base de donnees JSON a documents, zero dependance, ecrite en quatre langages.
+**Universal TinyDB** — base de donnees JSON a documents, zero dependance, ecrite en cinq langages.
 
 | Langage | Dossier | Standard | Dependances |
 |---|---|---|---|
@@ -8,6 +8,7 @@
 | **C** | [`c/`](c/) | C11 | [UList](https://github.com/Ulib-opensource/ulist), [UIO](https://github.com/Ulib-opensource/uio), [uprintf](https://github.com/Ulib-opensource/uprintf) |
 | **C++** | [`cpp/`](cpp/) | C++17 | [Prism](https://github.com/Ulib-opensource/prism) (header-only) |
 | **Java** | [`java/`](java/) | Java 17 | aucune (JRE ; `javac` ou ECJ embarqué) |
+| **PHP** | [`php/`](php/) | PHP >= 8.1 | aucune (pas de Composer) |
 
 ```
 utinydb/
@@ -15,6 +16,7 @@ utinydb/
 ├── c/          implementation C11   (libutinydb.a)
 ├── cpp/        implementation C++17 (libutinydb.a)
 ├── java/       implementation Java 17 (make test)
+├── php/        implementation PHP 8.1 (make test)
 └── Makefile    make test | make build | make deps | make clean
 ```
 
@@ -81,6 +83,8 @@ cd cpp && make test && make demo    # C++17 — 58 tests
 cd cpp && make bench                # micro-benchmark (1k/10k docs)
 cd java && make test && make demo   # Java 17 — 61 tests
 cd java && make bench               # micro-benchmark
+cd php  && make test && make demo   # PHP 8.1 — 61 tests
+cd php  && make bench               # micro-benchmark
 ```
 
 Le détail des API C (erreurs typées, moteur de requêtes avec opérateurs et
@@ -90,16 +94,16 @@ allocator, format `_meta`, ownership, complexité) est dans
 comparateurs/tri/limites, batch, backup, `compact()` et **limites d'usage**
 dans [`cpp/README.md`](cpp/README.md).
 
-## Garanties transversales (les 4 langages)
+## Garanties transversales (les 5 langages)
 
-| | Python | C | C++ | Java |
-|---|---|---|---|---|
-| Écriture atomique (tmp + fsync + rename) | ✓ | ✓ | ✓ | ✓ |
-| Format versionné `_meta` (v1) | ✓ | ✓ | ✓ | ✓ |
-| Fichiers lisibles entre les 4 implémentations | ✓ | ✓ | ✓ | ✓ |
-| `_id` positif unique, protégé (insert ignore, update interdit) | ✓ | ✓ | ✓ | ✓ |
-| `_id` manquant réparé au chargement, doublon refusé | ✓ | ✓ | ✓ | ✓ |
-| Modèle de concurrence documenté | threads + `file_lock` optionnel | single-thread | single-thread | single-thread |
+| | Python | C | C++ | Java | PHP |
+|---|---|---|---|---|---|
+| Écriture atomique (tmp + fsync + rename) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Format versionné `_meta` (v1) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Fichiers lisibles entre les 5 implémentations | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `_id` positif unique, protégé (insert ignore, update interdit) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `_id` manquant réparé au chargement, doublon refusé | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Modèle de concurrence documenté | threads + `file_lock` optionnel | single-thread | single-thread | single-thread | single-thread |
 
 * **C — codes d'erreur** : `utinydb_save/reload` retournent succès/échec,
   `utinydb_drop` dit si la collection existait, `utinydb_last_error()` +
@@ -111,8 +115,9 @@ dans [`cpp/README.md`](cpp/README.md).
   propose un verrou inter-processus `file_lock=True`. C est *single-thread*
   par défaut avec une option compile-time `-DUTINYDB_THREAD_SAFE` (mutex
   récursif POSIX, tests dédiés `make -C c test-threaded`). C++ et Java sont
-  *single-thread* (aucun verrou). Aucune des quatre implémentations n'est
-  multi-process par défaut (documenté).
+  *single-thread* (aucun verrou). PHP est *single-thread* par nature
+  (modèle requête). Aucune des cinq implémentations n'est multi-process
+  par défaut (documenté).
 
 ## Historique
 
