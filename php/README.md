@@ -1,0 +1,254 @@
+# UTinyDB — PHP
+
+Lightweight JSON document database in PHP, same file format and API
+vocabulary as the [Python](../python/), [C](../c/), [C++](../cpp/) and
+[Java](../java/) builds. **Zero dependencies** — no Composer, no
+extensions beyond the standard library.
+
+## Dependencies
+
+- **PHP >= 8.1** (enums, `fsync()`, `str_contains()`, first-class
+  callable syntax). Tested on PHP 8.5.
+- No Composer / no packages. In sandboxes without a PHP binary the
+  Makefile falls back to a PHP-wasm CLI
+  (`npm install @php-wasm/cli` in `$HOME/phpwasm`).
+
+## Quick Start
+
+```php
+<?php
+require 'src/autoload.php';
+
+use UtinyDB\Database;
+use UtinyDB\Doc;
+use UtinyDB\FindOptions;
+
+$db = Database::open('data.json');          // null only if path unusable
+$users = $db->collection('users');          // creates on first use
+
+$alice = new Doc();
+$alice->setStr('name', 'Alice');
+$alice->setInt('age', 30);
+$users->insert($alice);                     // clone + auto-increment _id
+
+$q = new Doc();
+$q->setStr('name', 'Alice');
+$found = $users->findOne($q);
+
+$adults = $users->findGt('age', 18.0);
+$top = $users->find(new Doc(), (new FindOptions())->sortBy('age')->limit(10));
+
+$db->close();                               // flush (also automatic on destruct)
+```
+
+```bash
+cd php
+make test      # run the suite (61 tests)
+make demo      # runnable tour of the API
+make bench     # micro-benchmark
+make lint      # syntax-check every file
+make clean
+```
+
+## API
+
+### Database
+
+```php
+Database::open($path);                       // open/create file
+Database::open($path, new OpenOptions()
+        ->pretty(true)->autoSave(true)
+        ->backup(false)->readOnly(false)
+        ->maxFileBytes(256 << 20));
+Database::memory();                          // in-memory only
+
+$db->save();            // -> bool, never throws
+$db->reload();          // -> bool, never throws
+$db->exportTo('b.json');// -> bool
+$db->compact();         // -> bool, canonical compact rewrite
+$db->beginBatch();      // defer auto-save...
+$db->endBatch();        // ...flush once at the end -> bool
+$db->isDirty();         // unsaved changes pending?
+$db->lastSaveOk();      // status of the last save/compact
+$db->close();           // flush + release (idempotent; also on __destruct)
+```
+
+### Collections
+
+```php
+$users = $db->collection('users');          // CREATES on first use
+$users = $db->requireCollection('users');   // never creates, throws
+                                            // OutOfBoundsException
+$db->findCollection('users');               // ?Collection (null if absent)
+$db->drop('users');
+$db->collectionCount();
+```
+
+**Collection names** must match `[A-Za-z_][A-Za-z0-9_-]{0,63}` —
+anything else makes `collection()` throw `InvalidArgumentException`;
+the JSON parser rejects them as a parse error instead of throwing.
+`_meta` is reserved for the file format.
+
+### Documents (Doc)
+
+```php
+$doc = new Doc();
+
+// Setters (_id writes ignored once the doc has a real id)
+$doc->setStr('name', 'Alice');
+$doc->setInt('age', 25);
+$doc->setDbl('score', 95.5);
+$doc->setBool('active', true);
+$doc->setNull('email');
+
+// Lenient getters (default when missing)
+$doc->getStr('name');     // ?string (null if missing/wrong type)
+$doc->getInt('age');      // int  (0 default; coerces float/bool)
+$doc->getDbl('score');    // float (0.0 default; coerces int)
+$doc->getBool('active');  // bool
+$doc->getType('age');     // ValType enum
+
+// Strict getters — nullable, no silent defaults
+$doc->tryGetStr('name');  // ?string
+$doc->tryGetInt('age');   // ?int   (strict: int field only)
+$doc->tryGetDbl('score'); // ?float (strict: float field only)
+$doc->tryGetBool('active');
+
+// Utilities
+$doc->has('name');
+$doc->getId();            // immutable once assigned
+$doc->fieldCount();
+$doc->removeField('key'); // ignored for "_id" on docs with an id
+$copy = $doc->copy();
+$doc->fields();           // array copy (insertion order preserved)
+```
+
+### CRUD
+
+```php
+// Insert (doc is CLONED internally; one save for insertMany)
+$stored = $users->insert($doc);
+$ids = $users->insertMany($docs);           // list<int>
+
+// Find — returns live handles (see ownership notes)
+$users->get($id);                           // ?Doc
+$users->findOne($query);                    // ?Doc
+$users->find($query);                       // list<Doc>
+$users->find($query, $opts);                // + sort/limit/offset
+$users->findAll();
+$users->count();
+$users->exists($query);
+$users->existsId($id);
+
+// Simple comparisons — never throw; missing field / wrong type = no match
+$users->findGt('age', 18.0);                // int AND float fields
+$users->findGte('age', 18.0);
+$users->findLt('age', 65.0);
+$users->findLte('age', 65.0);
+$users->findContains('name', 'ali');
+$users->findHas('email');
+
+// Update — merges data; "_id" in data is never applied
+$n   = $users->update($query, $data);       // int: number updated
+$ok  = $users->updateById($id, $data);      // bool: false if no such id
+
+// Delete
+$n   = $users->remove($query);              // int: number deleted
+$ok  = $users->removeById($id);             // bool: false if no such id
+$users->clear();
+
+// Aggregations
+$users->minInt('age'); $users->maxInt('age');
+$users->avg('age');    $users->sumInt('age');
+```
+
+**Ownership & mutation:** `find()` returns a fresh array of **live
+handles** into the collection. Writing through a handle directly
+bypasses `update()` and auto-save (documented escape hatch, same as
+the C++/Java builds) — prefer `update()` for writes. Handles are
+invalidated by `remove()`, `clear()`, `reload()`, `drop()`. The array
+returned by `fields()` is a value copy (PHP semantics).
+
+### Error policy (one rule per situation)
+
+| Situation | Behaviour |
+|---|---|
+| empty / `_meta` / invalid-charset collection name | throws `InvalidArgumentException` |
+| `requireCollection()` on a missing name | throws `OutOfBoundsException` |
+| `open()` — path unusable (directory, missing parent dir, unreadable, bigger than `maxFileBytes`) | returns `null` |
+| `open()` — invalid **content** (bad JSON / bad version / bad `_id`) | loads as an **empty** database (best-effort, documented) |
+| `save()` / `reload()` / `exportTo()` / `compact()` / `endBatch()` | `bool`, never throw (I/O error, disk full, permission denied, read-only refusal → `false`) |
+| auto-save failure (incl. `__destruct`) | silent by design; check `save()` / `lastSaveOk()` in normal flow |
+
+## File format & `_id` policy
+
+Identical to the other implementations:
+
+```json
+{
+  "_meta": { "version": 1 },
+  "users": [ {"_id": 1, "name": "Alice"} ],
+  "logs": []
+}
+```
+
+- `_meta.version` newer than the build → file rejected (empty db).
+- `_id` must be a unique positive integer ≤ 2147483647; missing ids
+  are repaired with the next auto-increment value; duplicates reject
+  the file (hand-edited content).
+- `insert()` ignores a user-supplied `_id`; `update()` never applies an
+  `_id` field; `setInt('_id', ...)` on a document that already has an
+  id is ignored.
+- Writes are atomic: `tmp` file → `fflush` + `fsync` → `rename`. Optional
+  `<file>.bak` keeps the previous version (`OpenOptions->backup`).
+- Numbers: integers stay `int`, decimals stay `float` on both sides of
+  a save/load round-trip (strict types everywhere).
+
+## Concurrency
+
+Single-threaded: no internal locking. Do not use one `Database` from
+several threads (PHP's usual request model makes this a non-issue).
+Multi-process access is NOT supported (last writer wins); saves are
+atomic so a reader never sees a torn file.
+
+## Benchmarks
+
+```bash
+make bench
+```
+
+Illustrative numbers — measured under **PHP-WASM** (this sandbox has
+no native PHP binary), so native PHP will be significantly faster:
+
+| Operation | Throughput (PHP-WASM) |
+|---|---|
+| `insert` 1k (auto-save off) | ~250 k docs/s |
+| `insert` 10k (auto-save off) | ~100 k docs/s |
+| `insertMany` (one save) | ~350 k docs/s |
+| `find` (match on field) | ~6 ms/query (linear scan) |
+| `save` (atomic, 10 k docs) | ~130 ms |
+| `reload` (10 k docs) | slow under WASM I/O |
+
+## Limits — what this is NOT for
+
+- **Not for large volumes**: everything is in RAM and the whole file is
+  re-read on load / re-written on save. A few MB of JSON (tens of
+  thousands of documents) is the intended envelope.
+- **Not multi-process**: several processes on the same file means
+  last-writer-wins races.
+- **Not ACID**: atomic saves protect against *torn files*, not against
+  partial rollback — `beginBatch()`/`endBatch()` gives "one write at
+  the file level", not transactions.
+- **Single-threaded**: no internal locks (see Concurrency).
+- **Intended for**: configuration stores, small tools, caches,
+  prototypes, embedded/edge scripts — not a system of record.
+
+## Name
+
+The project keeps the name **UTinyDB** across the five implementations
+(python/, c/, cpp/, java/, php/): same format on disk, same API
+vocabulary, one README at the root.
+
+## Licence
+
+Same as the repository root.

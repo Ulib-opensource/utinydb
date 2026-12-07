@@ -23,3 +23,6 @@ cpp/build/
 
 # Artefacts de build Java
 java/build/
+
+# Node (PHP-wasm fallback, jamais committe)
+node_modules/
