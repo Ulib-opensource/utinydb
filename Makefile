@@ -1,10 +1,11 @@
 # ============================================================
 # UTinyDB — raccourcis monorepo
 # ============================================================
-#   make test        les trois suites de tests
+#   make test        les quatre suites de tests
 #   make test-py     tests Python
 #   make test-c      tests C
 #   make test-cpp    tests C++
+#   make test-java   tests Java
 #   make build       bibliotheques C et C++
 #   make deps        clone les dependances C/C++ a cote du depot
 #   make clean       nettoie les artefacts de build
@@ -14,12 +15,12 @@ PYTHON   ?= python3
 MAKE     ?= make
 DEPS_DIR ?= ..
 
-.PHONY: help test test-py test-c test-cpp build clean deps
+.PHONY: help test test-py test-c test-cpp test-java build clean deps
 
 help:
-	@sed -n '3,10p' Makefile
+	@sed -n '3,11p' Makefile
 
-test: test-py test-c test-cpp
+test: test-py test-c test-cpp test-java
 	@echo ""
 	@echo "========================================"
 	@echo "  TOUTES LES SUITES SONT PASSEES"
@@ -36,6 +37,10 @@ test-c:
 test-cpp:
 	@echo "=== Tests C++ ==="
 	$(MAKE) -C cpp test
+
+test-java:
+	@echo "=== Tests Java ==="
+	$(MAKE) -C java test
 
 build:
 	@echo "=== Build C ==="
@@ -56,5 +61,6 @@ deps:
 clean:
 	$(MAKE) -C c clean
 	$(MAKE) -C cpp clean
+	$(MAKE) -C java clean
 	rm -rf python/build python/dist python/*.egg-info
 	find python -name __pycache__ -type d -prune -exec rm -rf {} +

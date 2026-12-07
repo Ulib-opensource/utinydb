@@ -20,3 +20,6 @@ c/build/
 cpp/build/
 *.o
 *.a
+
+# Artefacts de build Java
+java/build/
