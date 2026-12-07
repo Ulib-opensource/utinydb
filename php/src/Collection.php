@@ -496,4 +496,142 @@ final class Collection
     {
         return $this->docs[$i];
     }
+
+    /* ---------------------------------------------------------- */
+    /* CSV — RFC 4180 import/export (utdb-csv spec v1)             */
+    /* ---------------------------------------------------------- */
+
+    /** Export the collection as RFC 4180 CSV text (default options). */
+    public function toCsv(?CsvOptions $opts = null): string
+    {
+        $opts ??= new CsvOptions();
+        $d = Csv::delimiterOf($opts);
+        $out = '';
+        if ($opts->bom) {
+            $out .= "\xEF\xBB\xBF";
+        }
+        $cols = Csv::columns($this->docs);
+        if ($opts->header && $cols !== []) {
+            foreach ($cols as $i => $col) {
+                if ($i > 0) {
+                    $out .= $d;
+                }
+                Csv::putString($out, $col, $d, false);
+            }
+            $out .= "\r\n";
+        }
+        foreach ($this->docs as $doc) {
+            foreach ($cols as $i => $col) {
+                if ($i > 0) {
+                    $out .= $d;
+                }
+                Csv::putValue(
+                    $out, Csv::valueOf($doc, $col), $d,
+                    $opts->escapeFormulas
+                );
+            }
+            $out .= "\r\n";
+        }
+        return $out;
+    }
+
+    /**
+     * Write the collection to a CSV file. Returns false on I/O error.
+     */
+    public function exportCsv(string $path, ?CsvOptions $opts = null): bool
+    {
+        return file_put_contents($path, $this->toCsv($opts)) !== false;
+    }
+
+    /** Import CSV text (default options). */
+    public function fromCsv(string $text, ?CsvOptions $opts = null): int
+    {
+        $opts ??= new CsvOptions();
+        $d = Csv::delimiterOf($opts);
+        $recs = Csv::parse($text, $d);
+        if ($recs === null) {
+            return -1;                          /* unterminated quote */
+        }
+        if ($recs === []) {
+            return 0;                           /* empty file = 0 rows */
+        }
+        if (!$opts->header) {
+            return -1;                          /* header required */
+        }
+
+        /* --- header --- */
+        $cols = [];
+        foreach ($recs[0] as $cell) {
+            if ($cell[0] === '') {
+                return -1;                      /* empty column name */
+            }
+            if (in_array($cell[0], $cols, true)) {
+                return -1;                      /* duplicate column */
+            }
+            $cols[] = $cell[0];
+        }
+
+        /* --- build all documents (no mutation yet) --- */
+        $built = [];
+        $pending = [];
+        $nrows = count($recs);
+        for ($r = 1; $r < $nrows; $r++) {
+            $cells = $recs[$r];
+            if (count($cells) > count($cols)) {
+                return -1;                      /* too many cells */
+            }
+            $doc = new Doc();
+            $ncols = count($cols);
+            for ($i = 0; $i < $ncols; $i++) {
+                if ($i < count($cells)) {
+                    Csv::setCell(
+                        $doc, $cols[$i], $cells[$i][0], $cells[$i][1],
+                        $opts->inferTypes
+                    );
+                } else {
+                    $doc->setNull($cols[$i]);   /* short row -> null */
+                }
+            }
+            $cand = $doc->tryGetInt('_id');
+            $pending[] = ($cand !== null && $cand >= 1
+                    && $cand <= 2147483647) ? $cand : null;
+            $built[] = $doc;
+        }
+
+        /* --- apply: ids first, insert, one autoSave --- */
+        $used = [];
+        foreach ($built as $r => $doc) {
+            $keep = $pending[$r];
+            if ($keep !== null && !in_array($keep, $used, true)
+                    && !$this->existsId($keep)) {
+                $id = $keep;
+                $doc->assignId($id);
+                $doc->setValue('_id', $id);
+                if ($id >= $this->nextId) {
+                    $this->nextId = $id + 1;
+                }
+            } else {
+                $doc->removeField('_id');       /* invalid/dup -> auto */
+                $id = $this->nextId++;
+                $doc->assignId($id);
+                $doc->setValue('_id', $id);
+            }
+            $used[] = $id;
+            $this->docs[] = $doc;
+        }
+        $this->autoSave();
+        return count($built);
+    }
+
+    /**
+     * Import a CSV file. Returns -1 on I/O or structural error.
+     */
+    public function importCsv(string $path, ?CsvOptions $opts = null): int
+    {
+        $text = @file_get_contents($path);
+        if ($text === false) {
+            return -1;
+        }
+        return $this->fromCsv($text, $opts);
+    }
 }

@@ -4,7 +4,7 @@ Lightweight JSON document database in C11. Zero external dependencies beyond
 the U* ecosystem.
 
 ```bash
-make test           # build + run the test suite (96 tests)
+make test           # build + run the test suite (108 tests)
 make test-asan      # AddressSanitizer + UBSan
 make test-threaded  # thread-safety mode (UTINYDB_THREAD_SAFE)
 make bench          # micro-benchmarks
@@ -350,7 +350,7 @@ saves, batches. Notes:
 | Target | Purpose |
 |---|---|
 | `make build` / `debug` | static `build/libutinydb.a` (release/debug) |
-| `make test` | 96 tests, `-Werror -Wall -Wextra -Wpedantic -Wconversion` |
+| `make test` | 108 tests, `-Werror -Wall -Wextra -Wpedantic -Wconversion` |
 | `make test-asan` | ASan + UBSan |
 | `make test-threaded` | `UTINYDB_THREAD_SAFE` suite |
 | `make test-valgrind` | requires `valgrind` installed |
@@ -383,6 +383,38 @@ rollback of in-memory mutations and no isolation between writers. UTinyDB target
 tests and tools that benefit from a human-readable JSON file. Recommended
 limits: ≤ ~100k documents, ≤ ~50 MB file (hard guard: 256 MB by default).
 
+## CSV (RFC 4180)
+
+RFC 4180 import/export (`utdb-csv` spec v1 — identical in all five
+builds; shared binary fixtures in `tests/fixtures/*.csv`).
+
+```c
+UtCsvOptions o;
+utinydb_csv_options_default(&o);
+o.delimiter = ";"; o.escape_formulas = 1; o.bom = 1;
+
+char *text = ucol_to_csv(col, &o);        /* caller frees            */
+ucol_export_csv(col, "users.csv", &o);    /* 1 = ok, 0 = failure     */
+int n = ucol_from_csv(col, text, &o);     /* >= 0 rows, -1 = error   */
+int m = ucol_import_csv(col, "users.csv", &o); /* atomic             */
+free(text);
+```
+
+**Guarantees** — UTF-8, CRLF endings, minimal quoting, optional header,
+columns = union of fields with `_id` first, spaces are data. Reading
+accepts CR/LF/CRLF, skips blank lines, ignores the UTF-8 BOM and keeps
+the last record without terminator. **A quoted field is always a
+string** (`"007"`, `""`, `"30"`); inference maps empty → null,
+`true/false` → bool, integer without leading zero → int, fraction or
+exponent → float, else string. `escape_formulas` prefixes `'` on
+strings starting with `= + - @ TAB CR LF` (OWASP ASVS V1.2.10; numbers
+untouched). Import parses the whole text first: any structural error
+returns `-1` and leaves the collection unchanged; valid unique `_id`
+values in `[1, INT_MAX]` are preserved.
+
+**Limits**: no delimiter sniffing, no `#` comments, header required at
+import, single-byte delimiter.
+
 ## Roadmap / deliberately deferred (TDL items)
 
 | Item | Decision |
@@ -405,7 +437,7 @@ limits: ≤ ~100k documents, ≤ ~50 MB file (hard guard: 256 MB by default).
   batch mode + dirty tracking, backup/read-only/save-as options, custom
   allocator hooks, compile-time thread safety, `utinydb_validate_file`,
   aggregation `_out` variants, size_t counts, const-correct API, opaque
-  types, 94 tests (incl. ASan, threaded, fuzz, fixtures, invariants),
+  types, 108 tests (incl. ASan, threaded, fuzz, fixtures, invariants),
   benchmarks, pkg-config/CMake/shared/install.
 
 ## Specs

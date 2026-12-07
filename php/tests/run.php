@@ -23,6 +23,7 @@ require __DIR__ . '/test_api.php';
 require __DIR__ . '/test_aggregation.php';
 require __DIR__ . '/test_persistence.php';
 require __DIR__ . '/test_format.php';
+require __DIR__ . '/test_csv.php';
 
 echo "UTinyDB (PHP) — Full Test Suite\n";
 echo "========================================\n";
@@ -99,6 +100,21 @@ run_test('test_insert_ignores_user_id', 'test_insert_ignores_user_id');
 run_test('test_update_cannot_change_id', 'test_update_cannot_change_id');
 run_test('test_cross_language_fixtures', 'test_cross_language_fixtures');
 run_test('test_write_format_roundtrip', 'test_write_format_roundtrip');
+
+
+section('CSV');
+run_test('test_csv_export_crlf_minimal', 'test_csv_export_crlf_minimal');
+run_test('test_csv_export_bom_header_escape', 'test_csv_export_bom_header_escape');
+run_test('test_csv_import_inference', 'test_csv_import_inference');
+run_test('test_csv_import_quoted_always_string', 'test_csv_import_quoted_always_string');
+run_test('test_csv_import_ragged_atomic', 'test_csv_import_ragged_atomic');
+run_test('test_csv_import_errors', 'test_csv_import_errors');
+run_test('test_csv_import_id_policy', 'test_csv_import_id_policy');
+run_test('test_csv_fixture_no_final_crlf', 'test_csv_fixture_no_final_crlf');
+run_test('test_csv_fixture_ragged', 'test_csv_fixture_ragged');
+run_test('test_csv_fixture_bom_semicolon', 'test_csv_fixture_bom_semicolon');
+run_test('test_csv_fixture_injection_rfc4180', 'test_csv_fixture_injection_rfc4180');
+run_test('test_csv_write_matches_reader', 'test_csv_write_matches_reader');
 
 $failures = summary();
 exit($failures === 0 ? 0 : 1);

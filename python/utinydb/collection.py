@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import csv
 import io
+import re
 from typing import Any, Callable
 
 from .errors import QueryError, UniqueError
@@ -560,72 +561,268 @@ class Collection:
     def to_list(self) -> list[dict]:
         return copy.deepcopy(self._data)
 
-    def _csv_value(self, v: Any) -> Any:
-        if v is None:
-            return ''
-        if isinstance(v, (dict, list, set, tuple)):
-            return repr(v) if not isinstance(v, (dict, list)) else _jsonish(v)
-        if isinstance(v, (bytes, bytearray)):
-            return repr(bytes(v))
-        return v
-
-    def to_csv(self, path: str, encoding: str = 'utf-8') -> None:
-        """Export the collection to CSV (special types rendered as text)."""
-        if not self._data:
-            with open(path, 'w', newline='', encoding=encoding):
-                pass
-            return
-        all_keys: list[str] = []
-        for d in self._data:
-            for k in d:
-                if k not in all_keys:
-                    all_keys.append(k)
-        with open(path, 'w', newline='', encoding=encoding) as f:
-            writer = csv.DictWriter(f, fieldnames=all_keys)
-            writer.writeheader()
-            for d in self._data:
-                writer.writerow({k: self._csv_value(v) for k, v in d.items()})
+    # -- CSV (RFC 4180) --
+    #
+    # Export/import conforme RFC 4180 (BCP 13) + rfc4180-bis :
+    #   - ecriture CRLF, header optionnel, espaces = donnees (jamais de trim)
+    #   - quoting minimal : guillemets si delimiteur/"/CR/LF ; "" pour un "
+    #   - lecture : CRLF/LF/CR, BOM ignore, lignes vides ignorees,
+    #     dernier record sans fin de ligne accepte
+    #   - UTF-8, delimiteur configurable ("," par defaut)
+    # Inference de types a l'import (infer_types=True, defaut) :
+    #   - cellule vide non quotee -> None ; true/false -> bool ;
+    #     entier sans zero initial -> int ; float (fraction/exposant) -> float
+    #   - champ QUOTE -> toujours str (preserve "007", "", "30")
+    # Force-quote a l'export : les chaines qui ressemblent a null/bool/int/
+    # float sont quotees pour que le roundtrip preserve les types.
+    # Anti CSV-injection (OWASP ASVS V1.2.10) : escape_formulas=True prefixe
+    # "'" sur les chaines commençant par = + - @ tab CR LF (nombres intacts).
+    # Import atomique : tout le fichier est parse d'abord ; toute erreur
+    # structurelle -> -1, collection inchangee.
 
     @staticmethod
-    def _parse_csv_cell(value: str) -> Any:
-        """Best-effort typed parse of a CSV cell (int/float/bool/None/JSON)."""
-        if value == '':
-            return None
-        if value == 'True':
+    def _csv_looks_scalar(s: str) -> bool:
+        """True when an unquoted cell with this text would NOT stay a string."""
+        if s == '' or s in ('true', 'false', 'True', 'False'):
             return True
-        if value == 'False':
-            return False
-        try:
-            return int(value)
-        except ValueError:
-            pass
-        try:
-            return float(value)
-        except ValueError:
-            pass
-        if value[:1] in ('{', '[', "'"):
-            try:
-                import ast
-                return ast.literal_eval(value)
-            except (ValueError, SyntaxError):
-                pass
-        return value
+        if re.fullmatch(r'-?(0|[1-9][0-9]*)', s) is not None:
+            return True
+        if re.fullmatch(r'-?(0|[1-9][0-9]*)(\.\d+)?([eE][+-]?\d+)?', s) \
+                and ('.' in s or 'e' in s or 'E' in s):
+            return True
+        # Python legacy: literal_eval-ish cells (dict/list/quoted repr)
+        return s[:1] in ('{', '[', "'")
 
-    def from_csv(self, path: str, encoding: str = 'utf-8',
-                 mode: str = 'merge') -> int:
-        """Import CSV rows. mode: 'merge' | 'upsert' | 'replace'.
+    def _csv_format_cell(self, v: Any, delimiter: str,
+                         escape_formulas: bool) -> str:
+        """Format one value as a CSV cell (raw, quoting applied)."""
+        if v is None:
+            return ''
+        if isinstance(v, bool):          # before int: bool is an int subclass
+            return 'true' if v else 'false'
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, float):
+            if v != v or v in (float('inf'), float('-inf')):
+                return ''                # non-finite -> empty cell
+            return repr(v)
+        if isinstance(v, (dict, list)):
+            s = _jsonish(v)              # legacy: render containers as JSON
+        elif isinstance(v, (bytes, bytearray)):
+            s = repr(bytes(v))
+        else:
+            s = str(v)
+        if escape_formulas and s[:1] in ('=', '+', '-', '@', '\t', '\r', '\n'):
+            s = "'" + s                  # OWASP ASVS V1.2.10
+        needs_quote = (delimiter in s or '"' in s or '\n' in s or '\r' in s
+                       or self._csv_looks_scalar(s))
+        if needs_quote:
+            return '"' + s.replace('"', '""') + '"'
+        return s
 
-        Returns the number of rows processed.
+    def _csv_columns(self) -> list[str]:
+        """Union of fields in first-appearance order, _id pinned first."""
+        keys: list[str] = []
+        has_id = False
+        for d in self._data:
+            if '_id' in d:
+                has_id = True
+            for k in d:
+                if k != '_id' and k not in keys:
+                    keys.append(k)
+        return (['_id'] if has_id else []) + keys
+
+    def to_csv_string(self, *, delimiter: str = ',', header: bool = True,
+                      escape_formulas: bool = False, bom: bool = False) -> str:
+        """Render the collection as RFC 4180 CSV text (CRLF endings)."""
+        cols = self._csv_columns()
+        out = []
+        if bom:
+            out.append('\ufeff')
+        if header and cols:
+            out.append(delimiter.join(
+                self._csv_format_cell(c, delimiter, False) for c in cols))
+            out.append('\r\n')
+        for d in self._data:
+            cells = [self._csv_format_cell(d.get(c), delimiter, escape_formulas)
+                     for c in cols]
+            out.append(delimiter.join(cells))
+            out.append('\r\n')
+        return ''.join(out)
+
+    def to_csv(self, path: str, encoding: str = 'utf-8', *,
+               delimiter: str = ',', header: bool = True,
+               escape_formulas: bool = False, bom: bool = False) -> None:
+        """Export the collection to a CSV file (UTF-8, CRLF, RFC 4180).
+
+        Raises OSError on I/O failure (Python idiom; other builds return
+        a bool status).
         """
+        text = self.to_csv_string(delimiter=delimiter, header=header,
+                                  escape_formulas=escape_formulas, bom=bom)
+        enc = 'utf-8-sig' if bom else encoding
+        with open(path, 'w', newline='', encoding=enc) as f:
+            f.write(text)
+
+    @staticmethod
+    def _csv_parse_records(text: str, delimiter: str
+                           ) -> list[list[tuple[str, bool]]] | None:
+        """Parse CSV text into records of (value, was_quoted) cells.
+
+        Returns None on a structural error (unterminated quote).
+        """
+        if text.startswith('\ufeff'):
+            text = text[1:]
+        n = len(text)
+        i = 0
+        records: list[list[tuple[str, bool]]] = []
+        while i < n:
+            c = text[i]
+            if c in '\r\n':                 # blank line: skip
+                if c == '\r':
+                    i += 1
+                    if i < n and text[i] == '\n':
+                        i += 1
+                else:
+                    i += 1
+                continue
+            fields: list[tuple[str, bool]] = []
+            while True:
+                if i < n and text[i] == '"':
+                    i += 1
+                    buf: list[str] = []
+                    closed = False
+                    while i < n:
+                        if text[i] == '"':
+                            if i + 1 < n and text[i + 1] == '"':
+                                buf.append('"')
+                                i += 2
+                                continue
+                            i += 1
+                            closed = True
+                            break
+                        buf.append(text[i])
+                        i += 1
+                    if not closed:
+                        return None           # unterminated quoted field
+                    # lenient: swallow stray chars after the closing quote
+                    while i < n and text[i] not in (delimiter, '\r', '\n'):
+                        i += 1
+                    fields.append((''.join(buf), True))
+                else:
+                    buf = []
+                    while i < n and text[i] != delimiter and text[i] not in '\r\n':
+                        buf.append(text[i])
+                        i += 1
+                    fields.append((''.join(buf), False))
+                if i < n and text[i] == delimiter:
+                    i += 1
+                    continue
+                break
+            records.append(fields)
+            if i < n:
+                if text[i] == '\r':
+                    i += 1
+                    if i < n and text[i] == '\n':
+                        i += 1
+                elif text[i] == '\n':
+                    i += 1
+        return records
+
+    @staticmethod
+    def _csv_cell_value(raw: str, quoted: bool, infer: bool) -> Any:
+        if quoted:
+            return raw                    # quoted field is always a string
+        if raw == '':
+            return None                   # unquoted empty cell = null
+        if not infer:
+            return raw
+        if raw in ('true', 'True'):
+            return True
+        if raw in ('false', 'False'):
+            return False
+        if re.fullmatch(r'-?(0|[1-9][0-9]*)', raw) is not None:
+            try:
+                iv = int(raw)
+                if -(2 ** 63) <= iv < 2 ** 63:
+                    return iv
+            except ValueError:
+                pass
+        if re.fullmatch(r'-?(0|[1-9][0-9]*)(\.\d+)?([eE][+-]?\d+)?', raw) \
+                and ('.' in raw or 'e' in raw or 'E' in raw):
+            try:
+                fv = float(raw)
+                if fv == fv and fv not in (float('inf'), float('-inf')):
+                    return fv
+            except ValueError:
+                pass
+        return raw
+
+    def from_csv_string(self, text: str, *, delimiter: str = ',',
+                        header: bool = True, infer_types: bool = True,
+                        mode: str = 'merge') -> int:
+        """Import CSV text. Returns rows processed, or -1 on a structural
+        error (collection left unchanged). Header row required."""
         if mode not in ('merge', 'upsert', 'replace'):
             raise QueryError(f"invalid import mode: {mode!r}")
-        with open(path, 'r', encoding=encoding, newline='') as f:
-            reader = csv.DictReader(f)
-            rows = []
-            for row in reader:
-                doc = {k: self._parse_csv_cell(v) for k, v in row.items() if k}
-                rows.append(doc)
-        return self._import_rows(rows, mode=mode)
+        records = self._csv_parse_records(text, delimiter)
+        if records is None:
+            return -1
+        if not records:
+            return 0                      # empty file = nothing to import
+        if not header:
+            return -1                     # header required (documented)
+        header_cells = records[0]
+        cols: list[str] = []
+        for raw, _quoted in header_cells:
+            if raw == '' or raw in cols:
+                return -1                 # empty or duplicate column name
+            cols.append(raw)
+        rows: list[dict] = []
+        # _id policy: keep valid file ids unless already taken; auto rows
+        # get an explicit id so nothing can collide (atomic, deterministic)
+        assigned: set[int] = set()
+        if mode == 'replace':
+            next_id = 1
+        else:
+            existing = [d['_id'] for d in self._data
+                        if isinstance(d.get('_id'), int)
+                        and not isinstance(d.get('_id'), bool)]
+            next_id = max(existing, default=0) + 1
+        for rec in records[1:]:
+            if len(rec) > len(cols):
+                return -1                 # too many cells: structural error
+            doc: dict = {}
+            for idx, col in enumerate(cols):
+                if idx < len(rec):
+                    doc[col] = self._csv_cell_value(rec[idx][0], rec[idx][1],
+                                                    infer_types)
+                else:
+                    doc[col] = None       # short row: missing cells = null
+            given = doc.get('_id')
+            if (isinstance(given, int) and not isinstance(given, bool)
+                    and 1 <= given <= 2147483647 and given not in assigned):
+                assigned.add(given)
+                next_id = max(next_id, given + 1)
+            else:
+                doc['_id'] = next_id      # auto (invalid/duplicate id)
+                assigned.add(next_id)
+                next_id += 1
+            rows.append(doc)
+        return self._import_rows(rows, mode=mode, preserve_id=True)
+
+    def from_csv(self, path: str, encoding: str = 'utf-8',
+                 mode: str = 'merge', *, delimiter: str = ',',
+                 header: bool = True, infer_types: bool = True) -> int:
+        """Import CSV rows from a file. Returns rows processed, or -1 on a
+        structural error / unreadable file (collection left unchanged)."""
+        try:
+            with open(path, 'r', encoding=encoding, newline='') as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError):
+            return -1
+        return self.from_csv_string(text, delimiter=delimiter, header=header,
+                                    infer_types=infer_types, mode=mode)
 
     def to_jsonl(self, path: str, encoding: str = 'utf-8') -> None:
         """Export one JSON document per line (streaming-friendly format)."""

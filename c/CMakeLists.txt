@@ -22,6 +22,7 @@ file(GLOB ULIST_SOURCES "${ULIST_DIR}/src/*.c")
 add_library(utinydb STATIC
     src/utinydb.c
     src/utinydb_json.c
+    src/utinydb_csv.c
     src/uquery.c
     ${ULIST_SOURCES}
     ${UIO_DIR}/uio.c

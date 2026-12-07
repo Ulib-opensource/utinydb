@@ -2,6 +2,7 @@ package utinydb;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -417,5 +418,151 @@ public final class Collection {
     /** Document by position (for the JSON writer). */
     public Doc docAt(int i) {
         return docs.get(i);
+    }
+
+    /* ------------------------------------------------------------ */
+    /* CSV — RFC 4180 import/export (utdb-csv spec v1)               */
+    /* ------------------------------------------------------------ */
+
+    /** Export the collection as RFC 4180 CSV text (default options). */
+    public String toCsv() {
+        return toCsv(new CsvOptions());
+    }
+
+    /**
+     * Export the collection as RFC 4180 CSV text: UTF-8, CRLF endings,
+     * minimal quoting, columns = union of fields with {@code _id}
+     * first. See {@link CsvOptions}.
+     */
+    public String toCsv(CsvOptions opts) {
+        char d = Csv.delimiterOf(opts);
+        StringBuilder out = new StringBuilder();
+        if (opts.bom) out.append('\uFEFF');
+        List<String> cols = Csv.columns(docs);
+        if (opts.header && !cols.isEmpty()) {
+            for (int i = 0; i < cols.size(); i++) {
+                if (i > 0) out.append(d);
+                Csv.putString(out, cols.get(i), d, false);
+            }
+            out.append("\r\n");
+        }
+        for (Doc doc : docs) {
+            for (int i = 0; i < cols.size(); i++) {
+                if (i > 0) out.append(d);
+                Csv.putValue(out, Csv.valueOf(doc, cols.get(i)), d,
+                             opts.escapeFormulas);
+            }
+            out.append("\r\n");
+        }
+        return out.toString();
+    }
+
+    /** Write the collection to a CSV file. {@code false} on I/O error. */
+    public boolean exportCsv(String path) {
+        return exportCsv(path, new CsvOptions());
+    }
+
+    /** Write the collection to a CSV file. {@code false} on I/O error. */
+    public boolean exportCsv(String path, CsvOptions opts) {
+        try {
+            java.nio.file.Files.write(java.nio.file.Paths.get(path),
+                    toCsv(opts).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return true;
+        } catch (java.io.IOException e) {
+            return false;
+        }
+    }
+
+    /** Import CSV text (default options). */
+    public int fromCsv(String text) {
+        return fromCsv(text, new CsvOptions());
+    }
+
+    /**
+     * Import CSV text. Returns the number of rows imported, or -1 on a
+     * structural error — the collection is then left unchanged (the
+     * whole text is parsed before anything is inserted). Valid unique
+     * {@code _id} values are preserved; anything else gets the next
+     * auto id.
+     */
+    public int fromCsv(String text, CsvOptions opts) {
+        char d = Csv.delimiterOf(opts);
+        List<List<Csv.Cell>> recs = Csv.parse(text, d);
+        if (recs == null) return -1;             /* unterminated quote */
+        if (recs.isEmpty()) return 0;            /* empty file = 0 rows */
+        if (!opts.header) return -1;             /* header required     */
+
+        /* --- header --- */
+        List<String> cols = new ArrayList<>();
+        for (Csv.Cell c : recs.get(0)) {
+            if (c.val.isEmpty()) return -1;      /* empty column name   */
+            if (cols.contains(c.val)) return -1; /* duplicate column    */
+            cols.add(c.val);
+        }
+
+        /* --- build all documents (no mutation yet) --- */
+        List<Doc> built = new ArrayList<>();
+        List<Long> pending = new ArrayList<>();
+        for (int r = 1; r < recs.size(); r++) {
+            List<Csv.Cell> cells = recs.get(r);
+            if (cells.size() > cols.size()) return -1;  /* too many cells */
+            Doc doc = new Doc();
+            for (int i = 0; i < cols.size(); i++) {
+                if (i < cells.size())
+                    Csv.setCell(doc, cols.get(i), cells.get(i).val,
+                                cells.get(i).quoted, opts.inferTypes);
+                else
+                    doc.setNull(cols.get(i));    /* short row -> null    */
+            }
+            Long cand = null;
+            Object idv = doc.fields().get("_id");
+            if (idv instanceof Long) {
+                long v = (Long) idv;
+                if (v >= 1 && v <= Integer.MAX_VALUE) cand = v;
+            }
+            pending.add(cand);
+            built.add(doc);
+        }
+
+        /* --- apply: ids first, insert, one autoSave --- */
+        HashSet<Integer> used = new HashSet<>();
+        for (int r = 0; r < built.size(); r++) {
+            Doc doc = built.get(r);
+            Long keep = pending.get(r);
+            int id;
+            if (keep != null && !used.contains(keep.intValue()) &&
+                    !existsId(keep.intValue())) {
+                id = keep.intValue();
+                doc.assignId(id);
+                doc.setValue("_id", (long) id);
+                if (id >= nextId) nextId = id + 1;
+            } else {
+                doc.removeField("_id");          /* invalid/dup -> auto  */
+                id = nextId++;
+                doc.assignId(id);
+                doc.setValue("_id", (long) id);
+            }
+            used.add(id);
+            docs.add(doc);
+        }
+        autoSave();
+        return built.size();
+    }
+
+    /** Import a CSV file. -1 on I/O or structural error. */
+    public int importCsv(String path) {
+        return importCsv(path, new CsvOptions());
+    }
+
+    /** Import a CSV file. -1 on I/O or structural error. */
+    public int importCsv(String path, CsvOptions opts) {
+        try {
+            byte[] bytes = java.nio.file.Files.readAllBytes(
+                    java.nio.file.Paths.get(path));
+            return fromCsv(new String(bytes,
+                    java.nio.charset.StandardCharsets.UTF_8), opts);
+        } catch (java.io.IOException e) {
+            return -1;
+        }
     }
 }

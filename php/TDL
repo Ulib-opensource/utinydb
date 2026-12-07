@@ -1,0 +1,51 @@
+# TDL — UTinyDB PHP
+
+Scope initial : port PHP complet (fait, voir PR) ; section CSV = items à
+livrer avec le reste du lot CSV transversal (5 langages).
+
+## CSV — import/export (ajouté 2026-12-07)
+
+Références : RFC 4180 (BCP 13) [rfc-editor.org/rfc/rfc4180] + brouillon
+rfc4180-bis (lecture CR/LF/CRLF, UTF-8 par défaut, BOM) ; OWASP ASVS 5.0
+V1.2.10 + page OWASP "CSV Injection" pour l'anti formule-injection.
+
+1. Écriture conforme RFC 4180 : fin de ligne CRLF, dernier record terminé
+   par CRLF, header optionnel, espaces = données (jamais de trim).
+2. Quoting minimal : guillemets si le champ contient délimiteur, `"` ou
+   retour ; `"` interne doublé (`""`) ; lecture : un champ entre guillemets
+   peut contenir virgules/retours (multi-lignes).
+3. Lecture tolérante : CRLF/LF/CR acceptés, BOM UTF-8 ignoré, lignes vides
+   ignorées, dernier record sans fin de ligne accepté.
+4. UTF-8 + délimiteur configurable (`,` par défaut ; `;`, tab, `|`).
+5. Export : union des colonnes (ordre d'apparition), `_id` en 1re colonne
+   si présent ; null → cellule vide ; bool → true/false ; int ; float
+   (repris du writer JSON) ; string telle quelle.
+6. Import avec inférence de types (défaut ON) : cellule vide → null,
+   true/false → bool, entier sans zéro initial → int, float (fraction ou
+   exposant) → float, sinon string ; **champ quoté → toujours string**
+   (préserve "007", "" , "30").
+7. Force-quote à l'export : les strings qui ressemblent à null/bool/int/
+   float sont quotées pour que le roundtrip export→import préserve les
+   types (règle symétrique de 6).
+8. Import atomique : parse de toutes les lignes d'abord, puis insertion ;
+   toute erreur structurelle (trop de cellules, header manquant/doublon/
+   vide) → échec (-1/faux), collection inchangée ; lignes courtes →
+   cellules manquantes = null.
+9. Ids à l'import : colonne `_id` présente → ids conservés si uniques et
+   dans [1, 2^31-1] ; sinon auto-attribution ; next_id recalculé.
+10. Anti CSV-injection (OWASP ASVS V1.2.10) : option escapeFormulas
+    (défaut OFF pour le roundtrip) → préfixe `'` sur les SEULES strings
+    commençant par `=`, `+`, `-`, `@`, tab, CR, LF ; les nombres restent
+    des nombres ; trade-off Excel save/reopen documenté.
+11. API : toCsv/exportCsv + fromCsv/importCsv (noms adaptés au langage) ;
+    options : delimiter, header, inferTypes, escapeFormulas, bom.
+12. Tests : fixtures CSV partagées dans c/tests/fixtures/*.csv
+    (rfc4180, bom_semicolon, injection, ragged_short/long,
+    no_final_crlf) + roundtrip types + options + erreurs.
+13. README : section CSV (RFC 4180, inférence, injection, limites :
+    pas de sniffing de délimiteur, pas de commentaires #, header requis
+    à l'import).
+
+→ **LIVRÉ 2026-12-07** : items 1-13 (spec `utdb-csv` v1) implémentés
+  dans les 5 langages — writer/reader RFC 4180, 5 options, inférence,
+  anti-injection, import atomique + ids, fixtures partagées, README.

@@ -8,6 +8,7 @@
 #include "test_aggregation.cpp"
 #include "test_persistence.cpp"
 #include "test_format.cpp"
+#include "test_csv.cpp"
 
 int main(void)
 {
@@ -91,6 +92,22 @@ int main(void)
     TEST(test_update_cannot_change_id);
     TEST(test_cross_language_meta_file);
     TEST(test_export_atomic_and_reloadable);
+
+
+    /* CSV (RFC 4180) */
+    println("\n--- CSV ---\n");
+    TEST(test_csv_export_crlf_minimal);
+    TEST(test_csv_export_bom_header_escape);
+    TEST(test_csv_import_inference);
+    TEST(test_csv_import_quoted_always_string);
+    TEST(test_csv_import_ragged_atomic);
+    TEST(test_csv_import_errors);
+    TEST(test_csv_import_id_policy);
+    TEST(test_csv_fixture_no_final_crlf);
+    TEST(test_csv_fixture_ragged);
+    TEST(test_csv_fixture_bom_semicolon);
+    TEST(test_csv_fixture_injection_rfc4180);
+    TEST(test_csv_write_matches_reader);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();

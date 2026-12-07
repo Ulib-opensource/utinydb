@@ -87,6 +87,20 @@ public final class TestMain {
         UTest.run("testCrossLanguageFixtures", TestFormat::testCrossLanguageFixtures);
         UTest.run("testWriteFormatRoundtrip", TestFormat::testWriteFormatRoundtrip);
 
+        /* CSV (RFC 4180) */
+        UTest.run("testCsvExportCrlfMinimal", TestCsv::testCsvExportCrlfMinimal);
+        UTest.run("testCsvExportBomHeaderEscape", TestCsv::testCsvExportBomHeaderEscape);
+        UTest.run("testCsvImportInference", TestCsv::testCsvImportInference);
+        UTest.run("testCsvImportQuotedAlwaysString", TestCsv::testCsvImportQuotedAlwaysString);
+        UTest.run("testCsvImportRaggedAtomic", TestCsv::testCsvImportRaggedAtomic);
+        UTest.run("testCsvImportErrors", TestCsv::testCsvImportErrors);
+        UTest.run("testCsvImportIdPolicy", TestCsv::testCsvImportIdPolicy);
+        UTest.run("testCsvFixtureNoFinalCrlf", TestCsv::testCsvFixtureNoFinalCrlf);
+        UTest.run("testCsvFixtureRagged", TestCsv::testCsvFixtureRagged);
+        UTest.run("testCsvFixtureBomSemicolon", TestCsv::testCsvFixtureBomSemicolon);
+        UTest.run("testCsvFixtureInjectionRfc4180", TestCsv::testCsvFixtureInjectionRfc4180);
+        UTest.run("testCsvWriteMatchesReader", TestCsv::testCsvWriteMatchesReader);
+
         int failures = UTest.summary();
         System.exit(failures == 0 ? 0 : 1);
     }

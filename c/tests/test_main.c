@@ -14,6 +14,7 @@
 #include "test_validate.c"
 #include "test_invariants.c"
 #include "test_alloc.c"
+#include "test_csv.c"
 
 int main(void)
 {
@@ -148,6 +149,21 @@ int main(void)
     printf("\n--- Allocator ---\n");
     TEST(test_allocator_hooks_are_used);
     TEST(test_oom_failure_model);
+
+    /* CSV (RFC 4180) */
+    printf("\n--- CSV ---\n");
+    TEST(test_csv_export_crlf_minimal);
+    TEST(test_csv_export_bom_header_escape);
+    TEST(test_csv_import_inference);
+    TEST(test_csv_import_quoted_always_string);
+    TEST(test_csv_import_ragged_atomic);
+    TEST(test_csv_import_errors);
+    TEST(test_csv_import_id_policy);
+    TEST(test_csv_fixture_no_final_crlf);
+    TEST(test_csv_fixture_ragged);
+    TEST(test_csv_fixture_bom_semicolon);
+    TEST(test_csv_fixture_injection_rfc4180);
+    TEST(test_csv_write_matches_reader);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();
