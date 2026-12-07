@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from .errors import UniqueError
 from .query import _resolve
 
-
-class UniqueError(Exception):
-    pass
+__all__ = ['Index', 'UniqueError']
 
 
 class Index:

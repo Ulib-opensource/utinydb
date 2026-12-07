@@ -1,0 +1,10 @@
+{
+  "_meta": {
+    "version": 1
+  },
+  "users": [
+    {"_id": 1, "name": "Alice", "age": 30, "active": true, "note": null},
+    {"_id": 2, "name": "Bob", "age": 25.5, "active": false}
+  ],
+  "logs": []
+}

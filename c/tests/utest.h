@@ -41,6 +41,15 @@ static int utest_current_failed = 0;
         }                                                               \
     } while (0)
 
+#define ASSERT_NULL(ptr, msg)                                           \
+    do {                                                                \
+        if ((ptr) != NULL) {                                            \
+            printf("  FAIL %s:%d: %s (expected NULL)\n",                \
+                   __FILE__, __LINE__, (msg));                          \
+            utest_current_failed = 1;                                   \
+        }                                                               \
+    } while (0)
+
 #define TEST(name)                                                      \
     do {                                                                \
         utest_current_failed = 0;                                       \

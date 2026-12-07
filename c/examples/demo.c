@@ -6,7 +6,7 @@
 
 int main(void)
 {
-    uprintf("=== UTinyDB Demo ===\n\n");
+    uprintf("%s", "=== UTinyDB Demo ===\n\n");
 
     /* Open database */
     UTinyDB *db = utinydb_open("demo.json");
@@ -53,7 +53,7 @@ int main(void)
     udoc_free(d);
 
     /* Find all users */
-    uprintf("All users (%d):\n", ucol_count(users));
+    uprintf("All users (%zu):\n", ucol_count(users));
     UVec *all = ucol_find_all(users);
     ucol_foreach(all, doc) {
         uprintf("  [%d] %s, age %lld, role: %s\n",
@@ -88,17 +88,17 @@ int main(void)
     uprintf("\nAlice after update: age = %lld\n", udoc_get_int(alice, "age"));
 
     /* Aggregations */
-    uprintf("\nAggregations:\n");
-    uprintf("  count:   %d\n", ucol_count(users));
+    uprintf("%s", "\nAggregations:\n");
+    uprintf("  count:   %zu\n", ucol_count(users));
     uprintf("  min age: %lld\n", ucol_min_int(users, "age"));
     uprintf("  max age: %lld\n", ucol_max_int(users, "age"));
     uprintf("  avg age: %.1f\n", ucol_avg(users, "age"));
 
     /* Delete */
     ucol_delete_by_id(users, 3);
-    uprintf("\nAfter deleting Charlie: %d users\n", ucol_count(users));
+    uprintf("\nAfter deleting Charlie: %zu users\n", ucol_count(users));
 
-    uprintf("\nFile saved to demo.json\n");
+    uprintf("%s", "\nFile saved to demo.json\n");
     utinydb_close(db);
 
     /* Clean up demo file */

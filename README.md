@@ -40,6 +40,29 @@ users.find(where('age') >= 18, order_by='-age')                # fluent
 users.query("SELECT name FROM users WHERE age > 20")           # SQL
 ```
 
+### SQL dialect support (Python)
+
+| SQL feature | Support |
+|---|---|
+| SELECT \*, columns, aliases, DISTINCT | oui |
+| WHERE (= != < > <= >=), AND/OR/NOT | oui |
+| Arithmetic + - \* /, parentheses, CASE WHEN | oui |
+| IN, BETWEEN, LIKE, IS [NOT] NULL, EXISTS | oui |
+| Parameters ? and :name (injection-safe) | oui |
+| JOIN (inner) / LEFT JOIN (nested loop, as written) | oui |
+| GROUP BY, HAVING, COUNT/SUM/AVG/MIN/MAX | oui |
+| ORDER BY, LIMIT, OFFSET, UNION [ALL] | oui |
+| Sub-queries (IN/EXISTS/scalar, non-correlated) | oui |
+| INSERT / UPDATE / DELETE | oui |
+| EXPLAIN + index-aware planner | oui |
+| Nested columns address.city, dot-path updates | oui |
+| Query cost limit (max_query_rows) | oui (opt-in) |
+| RIGHT/FULL JOIN, window functions, CTE WITH | non |
+| Correlated sub-queries, DDL | non |
+
+Le détail complet (format fichier, migrations, sémantique des types,
+concurrence) est dans [`python/README.md`](python/README.md).
+
 ## C / C++
 
 Les dependances (ulist, uio, uprintf, prism) doivent etre des depots voisins :
@@ -50,9 +73,42 @@ make test      # les trois suites
 ```
 
 ```bash
-cd c && make test && make demo      # C11
-cd cpp && make test && make demo    # C++17
+cd c && make test && make demo      # C11 — 96 tests
+cd c && make test-asan test-threaded bench   # + ASan, concurrence, bench
+cd cpp && make test && make demo    # C++17 — 58 tests
+cd cpp && make bench                # micro-benchmark (1k/10k docs)
 ```
+
+Le détail des API C (erreurs typées, moteur de requêtes avec opérateurs et
+groupes DNF, tri/limite/projection, batch, options backup/read-only,
+allocator, format `_meta`, ownership, complexité) est dans
+[`c/README.md`](c/README.md). Côté C++ : politique d'erreurs, API const,
+comparateurs/tri/limites, batch, backup, `compact()` et **limites d'usage**
+dans [`cpp/README.md`](cpp/README.md).
+
+## Garanties transversales (les 3 langages)
+
+| | Python | C | C++ |
+|---|---|---|---|
+| Écriture atomique (tmp + fsync + rename) | ✓ | ✓ | ✓ |
+| Format versionné `_meta` (v1) | ✓ | ✓ | ✓ |
+| Fichiers lisibles entre les 3 implémentations | ✓ | ✓ | ✓ |
+| `_id` positif unique, protégé (insert ignore, update interdit) | ✓ | ✓ | ✓ |
+| `_id` manquant réparé au chargement, doublon refusé | ✓ | ✓ | ✓ |
+| Modèle de concurrence documenté | threads + `file_lock` optionnel | single-thread | single-thread |
+
+* **C — codes d'erreur** : `utinydb_save/reload` retournent succès/échec,
+  `utinydb_drop` dit si la collection existait, `utinydb_last_error()` +
+  `utinydb_strerror()` donnent la raison (`UTinyDBErr`), `utinydb_open()`
+  renvoie `NULL` sur fichier invalide/version trop récente.
+* **Format fichier** : racine = tables (listes d'objets) + `_meta`
+  (`version`, déclarations d'index). Voir `python/README.md`.
+* **Concurrence** : Python sérialise les opérations avec un `RLock` et
+  propose un verrou inter-processus `file_lock=True`. C est *single-thread*
+  par défaut avec une option compile-time `-DUTINYDB_THREAD_SAFE` (mutex
+  récursif POSIX, tests dédiés `make -C c test-threaded`). C++ est
+  *single-thread* (aucun verrou). Aucune des trois implémentations n'est
+  multi-process par défaut (documenté).
 
 ## Historique
 

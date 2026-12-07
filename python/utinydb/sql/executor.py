@@ -7,10 +7,11 @@ import re
 from typing import Any, TYPE_CHECKING
 
 from .parser import (
-    SQLError, SelectStmt, InsertStmt, UpdateStmt, DeleteStmt,
+    SQLError, SelectStmt, InsertStmt, UpdateStmt, DeleteStmt, ExplainStmt,
     ColumnRef, FuncCall, BinOp, UnaryOp, ValueList, SubQuery,
-    Param, NamedParam,
+    Param, NamedParam, CaseNode, _AliasedExpr,
 )
+from ..query import _resolve, _MISSING
 
 if TYPE_CHECKING:
     from ..database import UTinyDB
@@ -25,7 +26,10 @@ class SQLExecutor:
     def execute(self, stmt: Any, args: tuple = (), kwargs: dict | None = None) -> Any:
         self.args = args
         self.kwargs = kwargs or {}
+        self._examined = 0
 
+        if isinstance(stmt, ExplainStmt):
+            return self._explain(stmt.stmt)
         if isinstance(stmt, SelectStmt):
             return self._exec_select(stmt)
         elif isinstance(stmt, InsertStmt):
@@ -36,15 +40,110 @@ class SQLExecutor:
             return self._exec_delete(stmt)
         raise SQLError(f"Unknown statement type: {type(stmt)}")
 
+    def explain(self, stmt: Any, args: tuple = (), kwargs: dict | None = None) -> list[dict]:
+        """Return the execution plan of a parsed statement (no execution)."""
+        self.args = args
+        self.kwargs = kwargs or {}
+        self._examined = 0
+        if isinstance(stmt, ExplainStmt):
+            stmt = stmt.stmt
+        return self._explain(stmt)
+
+    # ── Query cost budget ──
+
+    def _examine(self, n: int) -> None:
+        limit = getattr(self.db, '_max_query_rows', None)
+        if limit is None:
+            return
+        self._examined += n
+        if self._examined > limit:
+            raise SQLError(
+                f"query cost limit exceeded: examined {self._examined} rows, "
+                f"max_query_rows={limit}"
+            )
+
+    # ── Planner: index selection ──
+
+    def _extract_equality(self, where: Any, base: str | None) -> dict:
+        """Collect top-level AND equalities on the base table (raw exprs)."""
+        out: dict = {}
+        if where is None:
+            return out
+
+        def walk(expr: Any) -> None:
+            if isinstance(expr, BinOp) and expr.op == 'AND':
+                walk(expr.left)
+                walk(expr.right)
+            elif isinstance(expr, BinOp) and expr.op == '=':
+                left = expr.left
+                if not isinstance(left, ColumnRef):
+                    return
+                if left.table is not None and base is not None and left.table != base:
+                    return  # qualifier belongs to a joined table
+                if left.name == '*' or '.' in left.name:
+                    return
+                right = expr.right
+                if isinstance(right, (ColumnRef, FuncCall, SubQuery, ValueList)):
+                    return  # column = column / subquery is not indexable
+                out[left.name] = right
+
+        walk(where)
+        return out
+
+    def _literal(self, v: Any) -> Any:
+        """Resolve a raw equality RHS to a literal (params resolved)."""
+        if isinstance(v, Param):
+            return self._get_param(v)
+        if isinstance(v, NamedParam):
+            return self._get_named_param(v)
+        if isinstance(v, (int, float, str, bool)) or v is None:
+            return v
+        return _MISSING
+
+    def _find_index(self, table: str, fields: set) -> str | None:
+        """Return the index key usable for ``fields``, or None (full scan)."""
+        if not fields or table not in self.db._data:
+            return None
+        col = self.db.collection(table)
+        for key, idx in col._indexes.items():
+            key_fields = key.split(',')
+            if len(key_fields) == 1:
+                if key_fields[0] in fields:
+                    return key
+            else:
+                # composite: every index field must be constrained
+                if set(key_fields) <= fields:
+                    return key
+        return None
+
+    def _scan_docs(self, table: str, where: Any, base: str | None) -> list[dict] | None:
+        """Use an index when possible; None means 'plain full scan'."""
+        raw_eq = self._extract_equality(where, base)
+        if not raw_eq:
+            return None
+        idx_key = self._find_index(table, set(raw_eq))
+        if idx_key is None:
+            return None
+        subset = {}
+        for f in idx_key.split(','):
+            val = self._literal(raw_eq[f])
+            if val is _MISSING:
+                return None
+            subset[f] = val
+        col = self.db.collection(table)
+        return col._find_raw(subset)
+
     # ── SELECT ──
 
     def _exec_select(self, stmt: SelectStmt) -> list[dict]:
-        # Build row set from FROM + JOINs
+        # Build row set from FROM + JOINs (index-aware scan on the base table)
         if stmt.table is None:
             # No FROM — e.g. SELECT 1+1
             rows = [{}]
         else:
-            rows = self._get_table(stmt.table, stmt.table_alias)
+            base = stmt.table_alias or stmt.table
+            docs = self._scan_docs(stmt.table, stmt.where, base)
+            rows = self._get_table(stmt.table, stmt.table_alias, docs=docs)
 
         # JOINs
         for join in stmt.joins:
@@ -106,12 +205,15 @@ class SQLExecutor:
 
         return rows
 
-    def _get_table(self, name: str, alias: str | None = None) -> list[dict]:
+    def _get_table(self, name: str, alias: str | None = None,
+                   docs: list[dict] | None = None) -> list[dict]:
         if name not in self.db._data:
             raise SQLError(f"Unknown table: '{name}'")
+        source = self.db._data[name] if docs is None else docs
+        self._examine(len(source))
         prefix = alias or name
         rows = []
-        for doc in self.db._data[name]:
+        for doc in source:
             row = {}
             for k, v in doc.items():
                 row[f'{prefix}.{k}'] = v
@@ -124,6 +226,7 @@ class SQLExecutor:
         if right_name not in self.db._data:
             raise SQLError(f"Unknown table: '{right_name}'")
         right_prefix = join.alias or right_name
+        self._examine(len(left_rows) * len(self.db._data[right_name]))
 
         result = []
         for left in left_rows:
@@ -175,7 +278,13 @@ class SQLExecutor:
         for row in rows:
             new_row = {}
             for col in stmt.columns:
-                if isinstance(col, ColumnRef):
+                if isinstance(col, CaseNode):
+                    val = self._eval_value(col, row)
+                    new_row[col.alias or 'case'] = val
+                elif isinstance(col, _AliasedExpr):
+                    val = self._eval_value(col.expr, row)
+                    new_row[col.alias or 'expr'] = val
+                elif isinstance(col, ColumnRef):
                     if col.name == '*':
                         if col.table:
                             prefix = col.table + '.'
@@ -206,6 +315,14 @@ class SQLExecutor:
                 val = self._eval_func(col, rows)
                 out_name = col.alias or f'{col.name}({col.arg.name if col.arg else "*"})'
                 result_row[out_name] = val
+            elif isinstance(col, CaseNode):
+                result_row[col.alias or 'case'] = (
+                    self._eval_value(col, rows[0]) if rows else None
+                )
+            elif isinstance(col, _AliasedExpr):
+                result_row[col.alias or 'expr'] = (
+                    self._eval_value(col.expr, rows[0]) if rows else None
+                )
             elif isinstance(col, ColumnRef):
                 val = self._resolve_col(col, rows[0]) if rows else None
                 out_name = col.alias or col.name
@@ -227,6 +344,10 @@ class SQLExecutor:
                     val = self._resolve_col(col, group_rows[0])
                     out_name = col.alias or col.name
                     row[out_name] = val
+                elif isinstance(col, CaseNode):
+                    row[col.alias or 'case'] = self._eval_value(col, group_rows[0])
+                elif isinstance(col, _AliasedExpr):
+                    row[col.alias or 'expr'] = self._eval_value(col.expr, group_rows[0])
                 elif isinstance(col, FuncCall):
                     val = self._eval_func(col, group_rows)
                     out_name = col.alias or f'{col.name}({col.arg.name if col.arg else "*"})'
@@ -312,8 +433,16 @@ class SQLExecutor:
             key = f'{col.table}.{col.name}'
             if key in row:
                 return row[key]
+            # nested document path: SELECT address.city → row['address']['city']
+            val = _resolve(row, key)
+            if val is not _MISSING:
+                return val
         if col.name in row:
             return row[col.name]
+        if '.' in col.name:
+            val = _resolve(row, col.name)
+            if val is not _MISSING:
+                return val
         # Try without prefix
         for k, v in row.items():
             if k.endswith(f'.{col.name}'):
@@ -362,6 +491,8 @@ class SQLExecutor:
             return self._eval_expr(expr.left, row) and self._eval_expr(expr.right, row)
         if expr.op == 'OR':
             return self._eval_expr(expr.left, row) or self._eval_expr(expr.right, row)
+        if expr.op in ('+', '-', '*', '/'):
+            return bool(self._eval_value(expr, row))
 
         left = self._eval_value(expr.left, row)
 
@@ -399,12 +530,39 @@ class SQLExecutor:
             return self._get_named_param(expr)
         if isinstance(expr, FuncCall):
             return self._eval_func(expr, [row])
-        if isinstance(expr, BinOp) and expr.op in ('+', '-'):
+        if isinstance(expr, CaseNode):
+            if expr.operand is None:
+                # searched CASE
+                for when_expr, then_expr in expr.whens:
+                    if self._eval_expr(when_expr, row):
+                        return self._eval_value(then_expr, row)
+            else:
+                operand_val = self._eval_value(expr.operand, row)
+                for when_expr, then_expr in expr.whens:
+                    try:
+                        if self._eval_value(when_expr, row) == operand_val:
+                            return self._eval_value(then_expr, row)
+                    except TypeError:
+                        continue
+            if expr.else_val is not None:
+                return self._eval_value(expr.else_val, row)
+            return None
+        if isinstance(expr, _AliasedExpr):
+            return self._eval_value(expr.expr, row)
+        if isinstance(expr, BinOp) and expr.op in ('+', '-', '*', '/'):
             left = self._eval_value(expr.left, row)
             right = self._eval_value(expr.right, row)
             if expr.op == '+':
                 return left + right
-            return left - right
+            if expr.op == '-':
+                return left - right
+            if expr.op == '*':
+                return left * right
+            if right == 0:
+                raise SQLError("division by zero")
+            result = left / right
+            # SQL-like: integer / integer stays float (documented dialect)
+            return result
         if isinstance(expr, SubQuery):
             results = self._exec_select(expr.select)
             if results and len(results) == 1 and len(results[0]) == 1:
@@ -468,6 +626,95 @@ class SQLExecutor:
             raise SQLError(f"Missing named parameter: '{param.name}'")
         return self.kwargs[param.name]
 
+    # ── EXPLAIN ──
+
+    def _explain(self, stmt: Any) -> list[dict]:
+        if isinstance(stmt, ExplainStmt):
+            stmt = stmt.stmt
+
+        if isinstance(stmt, SelectStmt):
+            steps: list[dict] = []
+            if stmt.table is None:
+                steps.append({'operation': 'SCAN', 'table': None,
+                              'index': None, 'type': 'constant row'})
+            else:
+                if stmt.table not in self.db._data:
+                    raise SQLError(f"Unknown table: '{stmt.table}'")
+                base = stmt.table_alias or stmt.table
+                raw_eq = self._extract_equality(stmt.where, base)
+                idx = self._find_index(stmt.table, set(raw_eq))
+                steps.append({
+                    'operation': 'SCAN',
+                    'table': stmt.table,
+                    'index': idx,
+                    'type': 'index lookup' if idx else 'full scan',
+                })
+            for join in stmt.joins:
+                steps.append({
+                    'operation': 'JOIN',
+                    'type': join.type,
+                    'table': join.table,
+                    'strategy': 'nested loop',
+                })
+            if stmt.where is not None:
+                steps.append({'operation': 'FILTER', 'detail': 'WHERE'})
+            if stmt.group_by:
+                keys = [
+                    (g.name if g.table is None else f'{g.table}.{g.name}')
+                    for g in stmt.group_by if isinstance(g, ColumnRef)
+                ]
+                steps.append({'operation': 'GROUP BY', 'keys': keys})
+            if stmt.having is not None:
+                steps.append({'operation': 'HAVING'})
+            if stmt.distinct:
+                steps.append({'operation': 'DISTINCT'})
+            if stmt.order_by:
+                steps.append({
+                    'operation': 'SORT',
+                    'keys': [
+                        {'expr': (o.expr.name if isinstance(o.expr, ColumnRef)
+                                  else type(o.expr).__name__),
+                         'desc': o.desc}
+                        for o in stmt.order_by
+                    ],
+                })
+            if stmt.offset:
+                steps.append({'operation': 'OFFSET', 'value': stmt.offset})
+            if stmt.limit is not None:
+                steps.append({'operation': 'LIMIT', 'value': stmt.limit})
+            if stmt.union is not None:
+                steps.append({'operation': 'UNION', 'all': stmt.union_all})
+            return steps
+
+        if isinstance(stmt, InsertStmt):
+            return [{'operation': 'INSERT', 'table': stmt.table}]
+
+        if isinstance(stmt, UpdateStmt):
+            if stmt.table not in self.db._data:
+                raise SQLError(f"Unknown table: '{stmt.table}'")
+            raw_eq = self._extract_equality(stmt.where, stmt.table)
+            idx = self._find_index(stmt.table, set(raw_eq))
+            return [{
+                'operation': 'UPDATE',
+                'table': stmt.table,
+                'index': idx,
+                'type': 'index lookup' if idx else 'full scan',
+            }]
+
+        if isinstance(stmt, DeleteStmt):
+            if stmt.table not in self.db._data:
+                raise SQLError(f"Unknown table: '{stmt.table}'")
+            raw_eq = self._extract_equality(stmt.where, stmt.table)
+            idx = self._find_index(stmt.table, set(raw_eq))
+            return [{
+                'operation': 'DELETE',
+                'table': stmt.table,
+                'index': idx,
+                'type': 'index lookup' if idx else 'full scan',
+            }]
+
+        raise SQLError(f"Cannot explain statement: {type(stmt).__name__}")
+
     # ── INSERT ──
 
     def _exec_insert(self, stmt: InsertStmt) -> dict:
@@ -493,18 +740,31 @@ class SQLExecutor:
         table = stmt.table
         if table not in self.db._data:
             raise SQLError(f"Unknown table: '{table}'")
+        for col_name, _ in stmt.assignments:
+            if col_name == '_id':
+                raise SQLError("_id is immutable and cannot be updated")
+
+        col = self.db.collection(table)
+        base = table
+        candidates = self._scan_docs(table, stmt.where, base)
+        if candidates is None:
+            candidates = self.db._data[table]
 
         count = 0
-        for doc in self.db._data[table]:
+        for doc in candidates:
             row = dict(doc)
             if stmt.where is None or self._eval_expr(stmt.where, row):
+                new_values = {}
                 for col_name, expr in stmt.assignments:
-                    val = self._eval_value(expr, row)
-                    doc[col_name] = val
+                    new_values[col_name] = self._eval_value(expr, row)
+                # hooks + schema validation + in-place commit
+                col._apply_update(doc, new_values)
                 count += 1
 
         if count > 0:
+            col._rebuild_indexes()
             self.db._auto_save()
+            self.db._invalidate_cache(table)
         return count
 
     # ── DELETE ──
@@ -514,15 +774,23 @@ class SQLExecutor:
         if table not in self.db._data:
             raise SQLError(f"Unknown table: '{table}'")
 
+        candidates = self._scan_docs(table, stmt.where, table)
+        if candidates is None:
+            candidates = self.db._data[table]
+
         to_remove = []
-        for doc in self.db._data[table]:
+        for doc in candidates:
             row = dict(doc)
             if stmt.where is None or self._eval_expr(stmt.where, row):
                 to_remove.append(doc)
 
+        col = self.db.collection(table)
         for doc in to_remove:
             self.db._data[table].remove(doc)
+            for idx in col._indexes.values():
+                idx.remove(doc)
 
         if to_remove:
             self.db._auto_save()
+            self.db._invalidate_cache(table)
         return len(to_remove)

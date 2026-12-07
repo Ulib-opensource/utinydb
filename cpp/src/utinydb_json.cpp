@@ -197,19 +197,37 @@ static std::unique_ptr<Doc> jp_parse_object(JParser& p)
     return doc;
 }
 
-/* Parse a JSON array of objects into a collection */
-static void jp_parse_array(JParser& p, Collection& col)
+/* Parse a JSON array of objects into a collection.
+ * Enforces the _id policy: positive unique integers; documents missing an
+ * _id are repaired (auto-assigned). Returns true on success. */
+static bool jp_parse_array(JParser& p, Collection& col)
 {
-    if (!jp_expect(p, '[')) return;
+    if (!jp_expect(p, '[')) return false;
 
     if (jp_peek(p) == ']') {
         p.pos++;
-        return;
+        return true;
     }
 
     for (;;) {
         auto doc = jp_parse_object(p);
-        if (!doc) break;
+        if (!doc) return false;
+
+        /* _id policy */
+        if (doc->has("_id")) {
+            if (doc->get_type("_id") != ValType::Int) return false;
+            int64_t idv = doc->get_int("_id");
+            if (idv < 1 || idv > 2147483647LL) return false;
+            for (int i = 0; i < col.doc_count(); i++) {
+                if (col.doc_at(i).id() == static_cast<int>(idv))
+                    return false; /* duplicate _id (file edited by hand?) */
+            }
+            doc->sync_id_from_field();
+        } else {
+            /* repair: missing _id gets the next auto-increment value */
+            doc->set_int("_id", static_cast<int64_t>(col.peek_next_id()));
+            doc->sync_id_from_field();
+        }
 
         /* Add directly (not via insert, to preserve _id) */
         col.add_doc_raw(std::move(doc));
@@ -219,7 +237,87 @@ static void jp_parse_array(JParser& p, Collection& col)
         else
             break;
     }
-    jp_expect(p, ']');
+    return jp_expect(p, ']');
+}
+
+/* Skip any JSON value (used for unknown _meta members). */
+static void jp_skip_value(JParser& p)
+{
+    char c = jp_peek(p);
+    if (c == '\"') {
+        std::string tmp;
+        jp_parse_string(p, tmp);
+        return;
+    }
+    if (c == '{' || c == '[') {
+        char open = c;
+        char close = (c == '{') ? '}' : ']';
+        int depth = 0;
+        while (p.pos < p.len) {
+            char ch = p.src[p.pos];
+            if (ch == open) depth++;
+            else if (ch == close) {
+                depth--;
+                p.pos++;
+                if (depth == 0) return;
+                continue;
+            }
+            p.pos++;
+        }
+        return;
+    }
+    /* primitives: number / true / false / null */
+    while (p.pos < p.len) {
+        char ch = p.src[p.pos];
+        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' ||
+            ch == '\t' || ch == '\n' || ch == '\r')
+            break;
+        p.pos++;
+    }
+}
+
+/* Parse the _meta object: validates "version" against FORMAT_VERSION. */
+static bool jp_parse_meta(JParser& p)
+{
+    if (!jp_expect(p, '{')) return false;
+    if (jp_peek(p) == '}') {
+        p.pos++;
+        return true;
+    }
+    int64_t version = 1;
+    for (;;) {
+        std::string key;
+        if (!jp_parse_string(p, key)) return false;
+        if (!jp_expect(p, ':')) return false;
+        if (key == "version") {
+            char c = jp_peek(p);
+            if (c == '-' || (c >= '0' && c <= '9')) {
+                /* parse integer literal directly */
+                bool neg = false;
+                if (c == '-') { neg = true; p.pos++; }
+                int64_t v = 0;
+                bool any = false;
+                while (p.pos < p.len && p.src[p.pos] >= '0' && p.src[p.pos] <= '9') {
+                    v = v * 10 + (p.src[p.pos] - '0');
+                    p.pos++;
+                    any = true;
+                }
+                if (!any) return false;
+                version = neg ? -v : v;
+            } else {
+                return false;
+            }
+        } else {
+            jp_skip_value(p);
+        }
+        if (jp_peek(p) == ',')
+            p.pos++;
+        else
+            break;
+    }
+    if (!jp_expect(p, '}')) return false;
+    if (version < 1 || version > FORMAT_VERSION) return false;
+    return true;
 }
 
 bool detail_json_parse(Database& db, const std::string& json)
@@ -229,6 +327,14 @@ bool detail_json_parse(Database& db, const std::string& json)
     p.pos = 0;
     p.len = static_cast<int>(json.size());
 
+    /* empty / whitespace-only input = empty database */
+    while (p.pos < p.len) {
+        char c = p.src[p.pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p.pos++;
+        else break;
+    }
+    if (p.pos >= p.len) return true;
+
     if (!jp_expect(p, '{')) return false;
 
     if (jp_peek(p) == '}') {
@@ -237,19 +343,37 @@ bool detail_json_parse(Database& db, const std::string& json)
     }
 
     for (;;) {
+        char c = jp_peek(p);
+        if (c == '}') break;
+        if (c != '"') return false;
         std::string col_name;
-        if (!jp_parse_string(p, col_name)) break;
-        if (!jp_expect(p, ':')) break;
+        if (!jp_parse_string(p, col_name)) return false;
+        if (!jp_expect(p, ':')) return false;
 
-        Collection& col = db.collection(col_name);
-        jp_parse_array(p, col);
+        if (col_name == "_meta") {
+            if (!jp_parse_meta(p)) return false;
+        } else {
+            /* validate BEFORE db.collection() (which throws) so a bad
+             * name fails the parse as a normal parse error (item:
+             * validation des noms de collection) */
+            if (!valid_collection_name(col_name)) return false;
+            Collection& col = db.collection(col_name);
+            if (!jp_parse_array(p, col)) return false;
+        }
 
         if (jp_peek(p) == ',')
             p.pos++;
         else
             break;
     }
-    jp_expect(p, '}');
+
+    if (!jp_expect(p, '}')) return false;
+    /* refuse trailing garbage */
+    while (p.pos < p.len) {
+        char c = p.src[p.pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p.pos++;
+        else return false;
+    }
     return true;
 }
 
@@ -343,12 +467,20 @@ std::string detail_json_write(const Database& db, bool pretty)
     buf += '{';
     jb_nl(buf, pretty);
 
+    /* _meta — format version (always written first) */
+    jb_indent(buf, 1, pretty);
+    buf += "\"_meta\": {";
+    jb_nl(buf, pretty);
+    jb_indent(buf, 2, pretty);
+    buf += "\"version\": " + std::to_string(FORMAT_VERSION);
+    jb_nl(buf, pretty);
+    jb_indent(buf, 1, pretty);
+    buf += '}';
+
     for (int c = 0; c < db.collection_count(); c++) {
         const auto& col = db.collection_at(c);
-        if (c > 0) {
-            buf += ',';
-            jb_nl(buf, pretty);
-        }
+        buf += ',';
+        jb_nl(buf, pretty);
         jb_indent(buf, 1, pretty);
         jb_write_string(buf, col.name());
         buf += pretty ? ": [" : ":[";

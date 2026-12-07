@@ -40,7 +40,7 @@ LDFLAGS_ASAN   = -fsanitize=address,undefined
 # Targets
 # ============================================================
 
-.PHONY: build debug test test-asan test-valgrind analyze clean check demo
+.PHONY: build debug test test-asan test-valgrind analyze clean check demo bench
 
 # --- Build (release) ---
 build: CXXFLAGS = $(CXXFLAGS_REL)
@@ -104,3 +104,9 @@ demo: CXXFLAGS = $(CXXFLAGS_DBG)
 demo: $(LIB)
 	$(CXX) $(CXXFLAGS) $(EXDIR)/demo.cpp -L$(BUILDDIR) -lutinydb -o $(BUILDDIR)/demo
 	@$(BUILDDIR)/demo
+
+# --- Bench (micro-benchmark, release flags) ---
+bench: CXXFLAGS = $(CXXFLAGS_REL)
+bench: $(LIB)
+	$(CXX) $(CXXFLAGS) $(EXDIR)/bench.cpp -L$(BUILDDIR) -lutinydb -o $(BUILDDIR)/bench
+	@$(BUILDDIR)/bench

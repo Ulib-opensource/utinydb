@@ -46,9 +46,11 @@ static void test_insert_many(void)
     Doc d2; d2.set_str("name", "B");
     Doc d3; d3.set_str("name", "C");
     std::vector<Doc> docs = {d1, d2, d3};
-    int n = users.insert_many(docs);
+    /* insert_many returns the created ids (item: insert_many -> ids) */
+    auto ids = users.insert_many(docs);
 
-    ASSERT_EQ(n, 3, "inserted 3");
+    ASSERT_EQ((int)ids.size(), 3, "inserted 3");
+    ASSERT_EQ(ids[0], 1, "first id is 1");
     ASSERT_EQ(users.count(), 3, "count is 3");
 }
 
@@ -217,4 +219,115 @@ static void test_drop(void)
     ASSERT_EQ(db->collection_count(), 1, "1 collection");
     db->drop("users");
     ASSERT_EQ(db->collection_count(), 0, "0 collections");
+}
+
+/* ---- Simple comparisons (item: comparateurs) ---- */
+
+static void test_comparators(void)
+{
+    using namespace utinydb;
+
+    auto db = Database::memory();
+    auto& scores = db->collection("scores");
+    Doc d1; d1.set_str("who", "a"); d1.set_int("score", 5);
+    Doc d2; d2.set_str("who", "b"); d2.set_dbl("score", 7.5);
+    Doc d3; d3.set_str("who", "c"); d3.set_int("score", 12);
+    Doc d4; d4.set_str("who", "d");           /* no score field */
+    Doc d5; d5.set_str("who", "e"); d5.set_str("score", "high");
+    Doc d6; d6.set_str("who", "f"); d6.set_bool("score", true);
+    scores.insert(d1); scores.insert(d2); scores.insert(d3);
+    scores.insert(d4); scores.insert(d5); scores.insert(d6);
+
+    /* numeric ops match Int AND Double, ignore missing / wrong types */
+    ASSERT_EQ((int)scores.find_gt("score", 7.5).size(), 1, "gt 7.5 -> only 12");
+    ASSERT_EQ((int)scores.find_gt("score", 5).size(), 2, "gt 5 -> 7.5 and 12");
+    ASSERT_EQ((int)scores.find_gte("score", 7.5).size(), 2, "gte 7.5");
+    ASSERT_EQ((int)scores.find_lt("score", 6).size(), 1, "lt 6 -> only 5");
+    ASSERT_EQ((int)scores.find_lte("score", 7.5).size(), 2, "lte 7.5");
+    ASSERT_EQ((int)scores.find_gt("score", 100).size(), 0, "gt 100 -> none");
+
+    /* string contains */
+    Doc q; q.set_str("name", "hello world");
+    auto& strings = db->collection("strings");
+    strings.insert(q);
+    ASSERT_EQ((int)strings.find_contains("name", "lo wo").size(), 1, "contains hit");
+    ASSERT_EQ((int)strings.find_contains("name", "zzz").size(), 0, "contains miss");
+
+    /* find_has: field present regardless of type */
+    ASSERT_EQ((int)scores.find_has("score").size(), 5, "has score (5 with field)");
+    ASSERT_EQ((int)scores.find_has("missing").size(), 0, "has missing");
+
+    /* const overloads */
+    const Collection& cscores = *db->find_collection("scores");
+    ASSERT_EQ((int)cscores.find_gt("score", 7.5).size(), 1, "const find_gt");
+    ASSERT_EQ((int)cscores.find_has("score").size(), 5, "const find_has");
+}
+
+/* ---- find with sort / limit / offset (item: tri et limite) ---- */
+
+static void test_find_options(void)
+{
+    using namespace utinydb;
+
+    auto db = Database::memory();
+    auto& items = db->collection("items");
+    for (int i = 0; i < 10; i++) {
+        Doc d;
+        d.set_str("name", "n" + std::to_string(i));
+        d.set_int("rank", 9 - i);   /* reversed order on purpose */
+        items.insert(d);
+    }
+
+    /* sort ascending by rank */
+    FindOptions opts;
+    opts.sort_by = "rank";
+    auto all = items.find(Doc(), opts);
+    ASSERT_EQ((int)all.size(), 10, "sort keeps all");
+    int prev = -1;
+    bool sorted = true;
+    for (auto *d : all) {
+        if (d->get_int("rank") < prev) sorted = false;
+        prev = d->get_int("rank");
+    }
+    ASSERT(sorted, "ascending order");
+
+    /* sort descending + limit */
+    opts.sort_desc = true;
+    opts.limit = 3;
+    auto top3 = items.find(Doc(), opts);
+    ASSERT_EQ((int)top3.size(), 3, "limit applied");
+    ASSERT_EQ(top3[0]->get_int("rank"), 9, "desc first is max rank");
+    ASSERT_EQ(top3[2]->get_int("rank"), 7, "desc third");
+
+    /* offset + limit */
+    FindOptions o2;
+    o2.sort_by = "rank";          /* ascending: 0..9 */
+    o2.offset = 2;
+    o2.limit = 4;
+    auto page = items.find(Doc(), o2);
+    ASSERT_EQ((int)page.size(), 4, "page size");
+    ASSERT_EQ(page[0]->get_int("rank"), 2, "offset skipped 2");
+
+    /* no sort = insertion order preserved */
+    FindOptions o3;
+    o3.limit = 2;
+    auto first2 = items.find(Doc(), o3);
+    ASSERT(first2[0]->get_str("name") && std::string(first2[0]->get_str("name")) == "n0",
+           "insertion order");
+    ASSERT(first2[1]->get_str("name") && std::string(first2[1]->get_str("name")) == "n1",
+           "insertion order 2");
+
+    /* empty result when offset beyond end */
+    FindOptions o4;
+    o4.offset = 100;
+    ASSERT_EQ((int)items.find(Doc(), o4).size(), 0, "offset beyond end");
+
+    /* const overload */
+    const Collection& citems = *db->find_collection("items");
+    FindOptions o5;
+    o5.sort_by = "rank";
+    o5.limit = 1;
+    auto ctop = citems.find(Doc(), o5);
+    ASSERT_EQ((int)ctop.size(), 1, "const find + opts");
+    ASSERT_EQ(ctop[0]->get_int("rank"), 0, "const sort asc first");
 }

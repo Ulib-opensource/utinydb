@@ -4,8 +4,10 @@
 /* Include all test files (single compilation unit) */
 #include "test_doc.cpp"
 #include "test_crud.cpp"
+#include "test_api.cpp"
 #include "test_aggregation.cpp"
 #include "test_persistence.cpp"
+#include "test_format.cpp"
 
 int main(void)
 {
@@ -38,6 +40,17 @@ int main(void)
     TEST(test_delete_by_id);
     TEST(test_clear);
     TEST(test_drop);
+    TEST(test_comparators);
+    TEST(test_find_options);
+
+    /* API / error policy (transversal) */
+    println("\n--- API ---");
+    TEST(test_valid_collection_names);
+    TEST(test_const_collection_api);
+    TEST(test_bool_status);
+    TEST(test_try_get);
+    TEST(test_id_immutable);
+    TEST(test_exists_id);
 
     /* Aggregations */
     println("\n--- Aggregations ---");
@@ -56,6 +69,28 @@ int main(void)
     TEST(test_in_memory);
     TEST(test_json_special_chars);
     TEST(test_null_values);
+    TEST(test_save_reload_status);
+    TEST(test_open_unusable_path);
+    TEST(test_read_only);
+    TEST(test_backup);
+    TEST(test_batch_single_save);
+    TEST(test_auto_save_off_dtor_flush);
+    TEST(test_compact);
+    TEST(test_save_errors);
+
+    /* Format / errors / _id policy (transversal) */
+    println("\n--- Format & Errors ---");
+    TEST(test_save_is_atomic_no_tmp_left);
+    TEST(test_meta_not_a_collection);
+    TEST(test_newer_version_rejected);
+    TEST(test_duplicate_id_rejected);
+    TEST(test_bad_id_rejected);
+    TEST(test_missing_id_repaired);
+    TEST(test_meta_reserved_name_throws);
+    TEST(test_insert_ignores_user_id);
+    TEST(test_update_cannot_change_id);
+    TEST(test_cross_language_meta_file);
+    TEST(test_export_atomic_and_reloadable);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();

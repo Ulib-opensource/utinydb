@@ -10,9 +10,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+# SQLError lives in the shared error hierarchy (utinydb.errors) so callers can
+# catch UTinyDBError uniformly. Re-exported here for backward compatibility.
+from ..errors import SQLError
 
-class SQLError(Exception):
-    pass
+__all__ = ['SQLError', 'parse_sql', 'tokenize', 'Parser']
 
 
 # ── Token types ──
@@ -37,6 +39,7 @@ _KEYWORDS = {
     'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE',
     'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'DISTINCT',
     'UNION', 'ALL', 'EXISTS',
+    'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'EXPLAIN',
 }
 
 _OP_CHARS = {'=', '!', '<', '>', '+', '-'}
@@ -123,7 +126,7 @@ def tokenize(sql: str) -> list[Token]:
             i += 2
             continue
 
-        if sql[i] in ('=', '<', '>', '+', '-'):
+        if sql[i] in ('=', '<', '>', '+', '-', '/'):
             tokens.append(Token(TOK_OP, sql[i], i))
             i += 1
             continue
@@ -190,6 +193,15 @@ class NamedParam:
     name: str = ''
 
 @dataclass
+class CaseNode:
+    """CASE WHEN ... THEN ... [ELSE ...] END (or simple CASE with operand)."""
+    operand: Any = None
+    whens: list = field(default_factory=list)  # list of (when_expr, then_expr)
+    else_val: Any = None
+    alias: str | None = None
+
+
+@dataclass
 class JoinClause:
     type: str = 'JOIN'  # JOIN or LEFT JOIN
     table: str = ''
@@ -235,6 +247,19 @@ class DeleteStmt:
     where: Any = None
 
 
+@dataclass
+class _AliasedExpr:
+    """Arithmetic select expression with an alias."""
+    expr: Any = None
+    alias: str | None = None
+
+
+@dataclass
+class ExplainStmt:
+    """EXPLAIN <statement> — returns the plan without executing."""
+    stmt: Any = None
+
+
 # ── Parser ──
 
 class Parser:
@@ -270,10 +295,13 @@ class Parser:
         tok = self.peek()
         return tok.type == TOK_WORD and tok.value.upper() in [w.upper() for w in words]
 
-    def parse(self) -> SelectStmt | InsertStmt | UpdateStmt | DeleteStmt:
+    def parse(self) -> SelectStmt | InsertStmt | UpdateStmt | DeleteStmt | ExplainStmt:
         tok = self.peek()
         if tok.type == TOK_WORD:
             w = tok.value.upper()
+            if w == 'EXPLAIN':
+                self.advance()
+                return ExplainStmt(stmt=self.parse())
             if w == 'SELECT':
                 stmt = self.parse_select()
                 return stmt
@@ -353,12 +381,18 @@ class Parser:
             cols.append(self.parse_select_column())
         return cols
 
-    def parse_select_column(self) -> ColumnRef | FuncCall:
+    def parse_select_column(self) -> ColumnRef | FuncCall | CaseNode | Any:
         tok = self.peek()
 
         # COUNT / SUM / AVG / MIN / MAX
         if tok.type == TOK_WORD and tok.value.upper() in ('COUNT', 'SUM', 'AVG', 'MIN', 'MAX'):
             return self.parse_func_call()
+
+        # CASE WHEN ... END
+        if tok.type == TOK_WORD and tok.value.upper() == 'CASE':
+            node = self.parse_case()
+            node.alias = self._parse_optional_alias()
+            return node
 
         # *
         if tok.type == TOK_STAR:
@@ -368,25 +402,61 @@ class Parser:
                 alias = self.advance().value
             return ColumnRef(name='*', alias=alias)
 
-        # column or table.column
-        if tok.type == TOK_WORD:
-            name1 = self.advance().value
-            if self.peek().type == TOK_DOT:
-                self.advance()
-                if self.peek().type == TOK_STAR:
-                    self.advance()
-                    return ColumnRef(table=name1, name='*')
-                name2 = self.advance().value
-                alias = None
-                if self.match_word('AS'):
-                    alias = self.advance().value
-                return ColumnRef(table=name1, name=name2, alias=alias)
-            alias = None
-            if self.match_word('AS'):
-                alias = self.advance().value
-            return ColumnRef(name=name1, alias=alias)
+        # unknown function call → clean error
+        if tok.type == TOK_WORD and self.tokens[self.pos + 1].type == TOK_PAREN_L:
+            raise SQLError(
+                f"Unknown function '{tok.value}' at position {tok.pos}"
+            )
 
-        raise SQLError(f"Expected column expression, got '{tok.value}' at position {tok.pos}")
+        # arithmetic / column expression (age * 2, a + b, t.col, col)
+        expr = self.parse_add()
+        if isinstance(expr, ColumnRef) and expr.alias is None:
+            expr.alias = self._parse_optional_alias(require_as=True)
+        elif not isinstance(expr, ColumnRef):
+            # arithmetic result — alias optional (AS or bare non-keyword word)
+            alias = self._parse_optional_alias()
+            if alias is not None:
+                if isinstance(expr, CaseNode):
+                    expr.alias = alias
+                else:
+                    # wrap plain arithmetic with an alias via a tiny marker
+                    expr = _AliasedExpr(expr=expr, alias=alias)
+        return expr
+
+    _CLAUSE_KEYWORDS = (
+        'FROM', 'WHERE', 'GROUP', 'HAVING', 'ORDER', 'LIMIT', 'OFFSET',
+        'UNION', 'JOIN', 'LEFT', 'ON', 'AND', 'OR', 'NOT', 'AS',
+    )
+
+    def _parse_optional_alias(self, require_as: bool = False) -> str | None:
+        if self.match_word('AS'):
+            return self.advance().value
+        if require_as:
+            return None
+        tok = self.peek()
+        if tok.type == TOK_WORD and not self.is_word(*self._CLAUSE_KEYWORDS):
+            return self.advance().value
+        return None
+
+    def parse_case(self) -> CaseNode:
+        self.expect(TOK_WORD, 'CASE')
+        operand = None
+        if not self.is_word('WHEN'):
+            operand = self.parse_add()
+        whens = []
+        while self.is_word('WHEN'):
+            self.advance()
+            when_expr = self.parse_expr()
+            self.expect(TOK_WORD, 'THEN')
+            then_expr = self.parse_expr()
+            whens.append((when_expr, then_expr))
+        if not whens:
+            raise SQLError("CASE requires at least one WHEN branch")
+        else_val = None
+        if self.match_word('ELSE'):
+            else_val = self.parse_expr()
+        self.expect(TOK_WORD, 'END')
+        return CaseNode(operand=operand, whens=whens, else_val=else_val)
 
     def parse_func_call(self) -> FuncCall:
         name = self.advance().value.upper()
@@ -550,18 +620,17 @@ class Parser:
         return UpdateStmt(table=table, assignments=assignments, where=where)
 
     def parse_assignment(self) -> tuple:
-        col = self.expect(TOK_WORD).value
+        # dotted path: address.city = ?
+        parts = [self.expect(TOK_WORD).value]
+        while self.peek().type == TOK_DOT:
+            self.advance()
+            parts.append(self.expect(TOK_WORD).value)
         self.expect(TOK_OP, '=')
         expr = self.parse_arith_expr()
-        return (col, expr)
+        return ('.'.join(parts), expr)
 
     def parse_arith_expr(self) -> Any:
-        left = self.parse_arith_atom()
-        while self.peek().type == TOK_OP and self.peek().value in ('+', '-'):
-            op = self.advance().value
-            right = self.parse_arith_atom()
-            left = BinOp(op=op, left=left, right=right)
-        return left
+        return self.parse_add()
 
     def parse_arith_atom(self) -> Any:
         tok = self.peek()
@@ -719,15 +788,35 @@ class Parser:
         return ValueList(values=values)
 
     def parse_add(self) -> Any:
-        left = self.parse_atom()
+        left = self.parse_mul()
         while self.peek().type == TOK_OP and self.peek().value in ('+', '-'):
             op = self.advance().value
+            right = self.parse_mul()
+            left = BinOp(op=op, left=left, right=right)
+        return left
+
+    def parse_mul(self) -> Any:
+        left = self.parse_atom()
+        while True:
+            tok = self.peek()
+            if tok.type == TOK_STAR:
+                self.advance()
+                op = '*'
+            elif tok.type == TOK_OP and tok.value in ('*', '/'):
+                self.advance()
+                op = tok.value
+            else:
+                break
             right = self.parse_atom()
             left = BinOp(op=op, left=left, right=right)
         return left
 
     def parse_atom(self) -> Any:
         tok = self.peek()
+
+        # CASE WHEN ... END
+        if tok.type == TOK_WORD and tok.value.upper() == 'CASE':
+            return self.parse_case()
 
         # Parenthesized expression
         if tok.type == TOK_PAREN_L:
@@ -800,7 +889,7 @@ class Parser:
         raise SQLError(f"Unexpected token '{tok.value}' at position {tok.pos}")
 
 
-def parse_sql(sql: str) -> SelectStmt | InsertStmt | UpdateStmt | DeleteStmt:
+def parse_sql(sql: str) -> SelectStmt | InsertStmt | UpdateStmt | DeleteStmt | ExplainStmt:
     tokens = tokenize(sql)
     parser = Parser(tokens)
     return parser.parse()

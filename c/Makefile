@@ -37,10 +37,10 @@ TEST_SRCS = $(TESTDIR)/test_main.c
 TEST_BIN  = $(BUILDDIR)/test_runner
 
 # Include paths
-INCS     = -I$(INCDIR) -I$(ULIST_INC) -I$(UIO_INC) -I$(UPRINTF_INC)
+INCS     = -I$(INCDIR) -I$(SRCDIR) -I$(ULIST_INC) -I$(UIO_INC) -I$(UPRINTF_INC)
 
 # Flags
-CFLAGS_BASE  = -std=c11 -Wall -Wextra -Wpedantic -Werror $(INCS)
+CFLAGS_BASE  = -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Werror $(INCS)
 CFLAGS_REL   = $(CFLAGS_BASE) -O2
 CFLAGS_DBG   = $(CFLAGS_BASE) -g -O0
 CFLAGS_ASAN  = $(CFLAGS_DBG) -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -50,7 +50,7 @@ LDFLAGS_ASAN = -fsanitize=address,undefined
 # Targets
 # ============================================================
 
-.PHONY: build debug test test-asan test-valgrind analyze clean check
+.PHONY: build debug test test-asan test-threaded test-valgrind analyze clean check bench shared install demo
 
 # --- Build (release) ---
 build: CFLAGS = $(CFLAGS_REL)
@@ -97,6 +97,15 @@ test-asan:
 	@echo "=== Running tests (ASan + UBSan) ==="
 	@$(BUILDDIR)/test_asan
 
+# --- Test with thread-safety enabled (POSIX) ---
+test-threaded: CFLAGS = $(CFLAGS_DBG) -DUTINYDB_THREAD_SAFE
+test-threaded:
+	@mkdir -p $(OBJDIR) $(BUILDDIR)
+	$(CC) $(CFLAGS) -DUTINYDB_THREAD_SAFE -pthread $(INCS) $(SRCS) $(DEP_SRCS) $(TESTDIR)/test_threaded.c -pthread -o $(BUILDDIR)/test_threaded
+	@echo ""
+	@echo "=== Running threaded tests (UTINYDB_THREAD_SAFE) ==="
+	@$(BUILDDIR)/test_threaded
+
 # --- Test with Valgrind ---
 test-valgrind: CFLAGS = $(CFLAGS_DBG)
 test-valgrind: $(LIB)
@@ -120,6 +129,28 @@ check: test-asan test-valgrind
 	@echo "========================================"
 	@echo "  ALL CHECKS PASSED"
 	@echo "========================================"
+
+# --- Benchmarks (examples/bench.c) ---
+bench: CFLAGS = $(CFLAGS_REL)
+bench: $(LIB)
+	$(CC) $(CFLAGS) $(EXDIR)/bench.c -L$(BUILDDIR) -lutinydb -o $(BUILDDIR)/bench
+	@$(BUILDDIR)/bench
+
+# --- Shared library ---
+shared: CFLAGS = $(CFLAGS_REL) -fPIC -DUTINYDB_BUILD_SHARED
+shared:
+	@mkdir -p $(BUILDDIR)/shared
+	$(CC) $(CFLAGS) -shared $(SRCS) $(DEP_SRCS) -o $(BUILDDIR)/shared/libutinydb.so
+	@echo "Built $(BUILDDIR)/shared/libutinydb.so (kept out of $(BUILDDIR)/ so static linking stays default)"
+
+# --- Install (PREFIX=/usr/local by default) ---
+PREFIX ?= /usr/local
+install: build
+	mkdir -p $(PREFIX)/include $(PREFIX)/lib $(PREFIX)/lib/pkgconfig
+	cp include/utinydb.h $(PREFIX)/include/
+	cp $(LIB) $(PREFIX)/lib/
+	sed -e 's|@PREFIX@|$(PREFIX)|g' utinydb.pc.in > $(PREFIX)/lib/pkgconfig/utinydb.pc
+	@echo "Installed to $(PREFIX)"
 
 # --- Demo ---
 demo: CFLAGS = $(CFLAGS_DBG)
