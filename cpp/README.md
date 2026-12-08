@@ -1,6 +1,35 @@
 # UTinyDB (C++)
 
 Lightweight JSON document database in C++17. Single external dependency.
+Same file format and API vocabulary as the [Python](../python/),
+[C](../c/), [Java](../java/) and [PHP](../php/) builds.
+
+```bash
+make test           # build + run the test suite (139 tests)
+make test-asan      # AddressSanitizer + UBSan
+make test-valgrind  # memory leak check
+make demo           # runnable tour of the API
+make bench          # micro-benchmark (1k/10k docs)
+```
+
+Documentation style: **Doxygen blocks in the public header**
+(`include/utinydb.hpp` — brief summary first, then `@param` / `@return`
+/ `@throws`, the convention of Abseil and fmt: the header *is* the
+reference). This README is the narrative reference: error policy,
+ownership rules and per-feature guides.
+
+## Contents
+
+1. [Dependencies](#dependencies) · [Quick start](#quick-start)
+2. [API](#api)
+   - [Database](#database) · [Error policy](#error-policy-one-rule-per-situation)
+   - [Collections](#collections) · [Documents](#documents-doc) · [CRUD](#crud)
+   - [Aggregations](#aggregations) · [Indexes](#indexes)
+   - [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
+   - [Query cache](#query-cache) · [Atomic operations](#atomic-operations)
+3. [File format & `_id` policy](#file-format--id-policy) · [Concurrency](#concurrency)
+4. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Build](#build) · [Benchmarks](#benchmarks)
+5. [Limits](#limits--what-this-is-not-for) · [Architecture](#architecture) · [Licence](#licence)
 
 ## Dependencies
 
@@ -17,7 +46,7 @@ using namespace prism;
 
 int main()
 {
-    auto db = Database::open("data.json");
+    auto db = Database::open("data.json");   // nullptr = unusable path
     auto& users = db->collection("users");
 
     // Insert
@@ -41,11 +70,13 @@ int main()
 ```
 
 The JSON file is human-readable and versioned (identical across the
-Python/C/C++ implementations):
+five implementations):
 
 ```json
 {
-  "_meta": {"version": 1},
+  "_meta": { "version": 1,
+             "indexes": { "users": [
+               {"fields": ["email"], "unique": true} ] } },
   "users": [
     {"_id": 1, "name": "Alice", "age": 25, "role": "admin"}
   ]
@@ -71,17 +102,6 @@ db->end_batch();       // ...and flush once at the end -> bool
 db->last_save_ok();    // status of the last save/compact attempt
 ```
 
-**Error policy (one rule per situation):**
-
-| Situation | Behaviour |
-|---|---|
-| Empty / `_meta` / invalid-charset collection name | throws `std::invalid_argument` |
-| `const collection()` on a missing name | throws `std::out_of_range` |
-| `open()` — path unusable (directory, missing parent dir, unreadable, bigger than `max_file_bytes`) | returns `nullptr` |
-| `open()` — file with invalid **content** (bad JSON / bad version / bad `_id`) | loads as an **empty** database (best-effort, documented) |
-| `save()` / `reload()` / `export_to()` / `compact()` / `end_batch()` | `bool`, never throw (I/O error, disk full, permission denied, read-only refusal → `false`) |
-| auto-save failure (incl. destructor) | silent by design; check `save()` / `last_save_ok()` in normal flow |
-
 ```cpp
 OpenOptions opts;
 opts.pretty         = true;    // indented output
@@ -90,6 +110,29 @@ opts.backup         = false;   // keep <file>.bak of the previous version
 opts.read_only      = false;   // refuse all disk writes (save() -> false)
 opts.max_file_bytes = 256 << 20;  // load guard (default 256 MiB)
 auto db = Database::open("data.json", opts);
+```
+
+### Error policy (one rule per situation)
+
+| Situation | Behaviour |
+|---|---|
+| Empty / `_meta` / invalid-charset collection name | throws `std::invalid_argument` |
+| `const collection()` on a missing name | throws `std::out_of_range` |
+| `open()` — path unusable (directory, missing parent dir, unreadable, bigger than `max_file_bytes`) | returns `nullptr` |
+| `open()` — file with invalid **content** (bad JSON / bad version / bad `_id` / unique-index violation at restore) | loads as an **empty** database (best-effort, documented) |
+| `save()` / `reload()` / `export_to()` / `compact()` / `end_batch()` | `bool`, never throw (I/O error, disk full, permission denied, read-only refusal → `false`) |
+| auto-save failure (incl. destructor) | silent by design; check `save()` / `last_save_ok()` in normal flow |
+| Schema / FK violation on insert or update | throws `ConstraintError` |
+| Duplicate value on a unique index | throws `UniqueError` (derives from `ConstraintError`) |
+
+```cpp
+try {
+    users.create_unique_index("email");
+} catch (const UniqueError& e) {          // IS-A ConstraintError
+    // "Unique constraint failed on field 'email': value already exists"
+} catch (const ConstraintError& e) {      // schema / FK too
+    ...
+}
 ```
 
 ### Collections
@@ -119,6 +162,8 @@ doc.set_int("age", 25);
 doc.set_dbl("score", 95.5);
 doc.set_bool("active", true);
 doc.set_null("email");
+doc.set_object("address", nested);       // takes a Doc by value
+doc.set_array("tags", {Value("a"), Value(1)});
 
 // Getters (return default if missing)
 const char* name = doc.get_str("name");  // nullptr if missing
@@ -195,15 +240,6 @@ invalidated by `remove()` / `clear()` / `reload()` / `drop()`; on a given
 document, `get_str()` / `try_get_str()` views are invalidated by any
 mutation of that document.
 
-### Iterating Results
-
-```cpp
-auto results = col.find(query);
-for (auto* doc : results) {
-    println("{}", doc->get_str("name"));
-}
-```
-
 ### Aggregations
 
 ```cpp
@@ -211,19 +247,192 @@ col.min_int("age");
 col.max_int("age");
 col.avg("age");
 col.sum_int("score");
+col.distinct("role");                 // + optional condition
+col.group_by("dept", opts);           // count / avg / sum / min / max
 ```
+
+Missing and non-numeric values are skipped; empty collection → `0` / `0.0`.
+
+### Indexes
+
+Per-collection field indexes (python `index.py` parity), **persisted in
+`_meta.indexes`** and rebuilt eagerly at open.
+
+```cpp
+users.create_index("email");                    // single field
+users.create_unique_index("email");             // unique
+users.create_index(std::vector<std::string>{"city", "age"});  // composite
+users.create_index("counters.views");           // dot path into objects
+
+auto infos = users.indexes();                   // vector<IndexInfo>
+// infos[i].fields, infos[i].unique
+users.drop_index("email");                      // unknown = no-op
+
+Doc q; q.set_str("email", "a@x");
+users.find(q);                                   // accelerated automatically
+```
+
+Semantics (identical in Python / C):
+
+* **Key** = canonical tuple of the field values **in declaration order**;
+  dot paths walk into nested objects; a missing field is a distinct
+  sentinel (never equal to null). Numbers are canonical (`5` ≡ `5.0`).
+* **Unique**: a second document with the same key throws `UniqueError`
+  — checked **before** the document is stored, so a failed insert never
+  mutates the collection. Creating a unique index over data that already
+  violates it throws `ConstraintError` and the index is **not stored**.
+* Maintenance: insert checks unique first then appends; update rebuilds
+  after commit; remove deletes the old key; `clear()` resets the whole
+  registry (python parity).
+* On open, `_meta.indexes` is restored and every index rebuilt; a
+  violation makes the file invalid content → empty database (documented
+  C++ policy, same as bad JSON).
+* `find()` / `find_one()` accelerate equality lookups on a declared
+  single field or a composite fully covered by the condition (declared
+  order or same set); otherwise a normal scan runs — results are
+  identical.
+
+### Schema + foreign keys
+
+Optional per-collection validation (python `schema.py` parity), off
+by default.
+
+```cpp
+users.schema({{"age", ValType::Int},
+              {"name", FieldSpec(ValType::String).require()},
+              {"plan", FieldSpec(ValType::String).with_default("free")},
+              {"role", FieldSpec().one_of({"admin", "user"})},
+              {"score", FieldSpec({ValType::Int, ValType::Double})}});
+users.schema({{"age", FieldSpec(ValType::Int)
+                      .check_fn([](const Value &v) { ... })}});
+players.foreign_key("team", "teams", "code");   // "_id" default
+auto fields = users.schema_fields();
+```
+
+Rules (python `FieldRule`):
+
+- `required` — missing/None value rejected on insert (default false).
+- `default` — applied **on insert only** (never back-fills on
+  update) and checked against the type at declaration.
+- type — `bool` is **not** accepted for `int` fields; `int` **is**
+  accepted for `float`/`double` fields (documented strictness).
+- `in` — value must be one of the listed values.
+- `check` — arbitrary predicate/callable, must return true.
+
+Foreign keys are validated on **insert/update only** — no cascade, no
+referential repair on delete ("light FK"): a value must exist in
+`ref_collection.ref_field` (default `_id`); None/absent is allowed.
+
+Schemas are **session-level**: they are not persisted in the file
+format (reopening a database requires re-declaring them).
+
+Violations throw `ConstraintError` (`UniqueError` for unique indexes).
+
+### Hooks (before/after)
+
+Per-collection middleware (`HookManager` python parity): callbacks
+fire in registration order around `insert`, `update` and `remove`.
+
+```cpp
+users.before("insert", [](Doc& d) -> std::optional<Doc> {
+    d.set_str("status", "active");
+    return std::nullopt;         // or a Doc to substitute it
+});
+users.after("insert", [](Doc& d) { /* observe */ });
+users.before_update_ops([](const std::vector<Op>& ops) { /* ... */ });
+```
+
+- `before("delete")` return value is discarded (python ignores it
+  too) — in-place mutations still apply. `after_*` observe only.
+- **Throwing from a hook aborts the operation**; work already
+  committed earlier in the same call stays committed (python
+  exceptions propagate the same way).
+- The ops path (`update_ops`) runs `before_update_ops` (read-only
+  list) plus `after_update` per document.
+- `clear()` does not fire delete hooks (python's `clear()` either).
+
+### Query cache
+
+Optional LRU result cache (`QueryCache` python parity), off by
+default.
+
+```cpp
+QueryCache &cache = db->enable_query_cache(128);  // < 1 throws
+long h = cache.hits(), m = cache.misses();
+size_t n = cache.size();
+db->disable_query_cache();          // keeps entries + counters
+cache.clear();
+db->invalidate_cache("users");      // "" = everything
+```
+
+`find(query)` and `find(query, FindOptions)` are cached;
+`find_all()` is not.
+
+- Only **document conditions** are cached; the fluent builder path is
+  never cached (python's fluent `Query` has no stable key).
+- Key = (collection, condition, options): any `FindOptions` change
+  (sort/limit/offset) is a separate entry.
+- LRU eviction beyond `max_size` (>= 1, else error); `disable`
+  keeps entries **and** hit/miss counters (python parity).
+- Entries **borrow the live handles** `find()` already returns and
+  are invalidated by every mutation of the affected collection —
+  a hit is always exactly what a fresh find would return.
+
+### Atomic operations
+
+MongoDB-style update operators (`ops.*` python parity), applied in
+order; validation runs before anything is committed:
+
+```cpp
+std::vector<Op> ops = {
+    Op::set("role", Value("admin")),
+    Op::unset("temp"),
+    Op::increment("score", Value(10)),
+    Op::push("tags", Value("vip")),
+    Op::rename_field("name", "full_name"),
+};
+int n = col.update_ops(query, ops);            // dot paths work
+bool ok = col.update_by_id_ops(id, ops);
+```
+
+Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
+`addToSet`, `min`, `max`, `toggle`, `currentTimestamp`, `removeField`,
+`renameField` (13, one per language).
+
+## File format & `_id` policy
+
+See [`python/README.md`](../python/README.md) — the format is identical
+across implementations:
+
+* `_meta.version` > `FORMAT_VERSION` → the database loads as empty.
+* `_meta.indexes` is restored at open (indexes rebuilt, violations →
+  empty database).
+* Documents with a missing `_id` are repaired (auto-assigned); duplicate or
+  non-positive `_id` → empty database (documented best-effort parsing).
+* `insert()` ignores a user-supplied `_id`; `update()` merges fields but can
+  never change `_id`.
+* Writes are atomic: `tmp` → `fsync` → `rename`. Optional `<file>.bak`
+  (`OpenOptions.backup`) keeps the previous version.
+
+## Concurrency
+
+Single-threaded: no internal locking, unlike a thread-safe wrapper.
+Concurrent access from several threads or processes can corrupt data —
+serialize access yourself (saves are atomic: a reader sees the old or the
+new file, never a torn one).
 
 ## Build
 
 ```bash
-make test           # Build + run tests (70 tests)
+make test           # Build + run tests (139 tests)
 make test-asan      # AddressSanitizer + UBSan
 make test-valgrind  # Memory leak check
 make demo           # Build and run example
 make clean
 ```
 
-Adjust the Prism dependency path in the Makefile (`PRISM_INC`) to match your setup.
+Adjust the Prism dependency path in the Makefile (`PRISM_INC`) to match
+your setup.
 
 ## Benchmarks
 
@@ -258,47 +467,6 @@ mileage will vary:
 - **Intended for**: configuration stores, small tools, caches, prototypes,
   embedded/edge scripts — not a system of record.
 
-## Name
-
-The project keeps the name **UTinyDB** across the three implementations
-(python/, c/, cpp/): same format on disk, same API vocabulary, one README
-at the root. The C++ headers live in `utinydb.hpp` / `utinydb.cpp` — no
-rename is planned.
-
-## Architecture
-
-```
-utinydb-cpp/
-+-- include/
-|   +-- utinydb.hpp         # Public API header
-+-- src/
-|   +-- utinydb.cpp         # Core: Doc, Collection, Database
-|   +-- utinydb_json.cpp    # JSON parser/writer
-+-- tests/
-|   +-- utest.h             # Mini test framework
-|   +-- test_main.cpp       # Test runner
-|   +-- test_doc.cpp        # Doc tests
-|   +-- test_crud.cpp       # CRUD tests
-|   +-- test_aggregation.cpp # Aggregation tests
-|   +-- test_persistence.cpp # File I/O tests
-+-- examples/
-|   +-- demo.cpp            # Usage example
-+-- Makefile
-```
-
-## C vs C++ API Comparison
-
-| C | C++ |
-|---|-----|
-| `UTinyDB *db = utinydb_open(path)` | `auto db = Database::open(path)` |
-| `UCollection *col = utinydb_collection(db, "users")` | `auto& col = db->collection("users")` |
-| `UDoc *doc = udoc_new()` | `Doc doc;` |
-| `udoc_set_str(doc, "k", "v")` | `doc.set_str("k", "v")` |
-| `uprintf("Hello %s\n", name)` | `println("Hello {}", name)` |
-| `UVec *r = ucol_find(col, q)` | `auto r = col.find(q)` |
-| `ucol_foreach(r, d) { ... }` | `for (auto* d : r) { ... }` |
-| `uvec_free(r); udoc_free(doc); utinydb_close(db)` | RAII (automatic) |
-
 ## CSV (RFC 4180)
 
 RFC 4180 import/export (`utdb-csv` spec v1 — identical in all five
@@ -329,47 +497,89 @@ values in `[1, 2^31-1]` are preserved.
 **Limits**: no delimiter sniffing, no `#` comments, header required at
 import, single-byte delimiter.
 
+## JSON Lines (JSONL)
+
+One JSON document per line (`utdb-jsonl` spec v1 — identical in all five
+builds): a compact, stream-friendly export, plus row-level import with
+`_id` preservation (python `to_jsonl` / `from_jsonl`).
+
+```cpp
+bool ok = users.to_jsonl("users.jsonl");
+int n  = users.from_jsonl("users.jsonl", ImportMode::Merge, true);
+bool rc = db->import_from("backup.json", ImportMode::Replace);
+```
+
+- `ImportMode::{Merge,Upsert,Replace}` — skip existing `_id` /
+  update by `_id` / clear the target first.
+- `preserve_id` keeps a valid positive integer `_id` from the row
+  (`next_id` bumped past it); anything else gets an auto id.
+- Blank lines are skipped; an invalid JSON line aborts the whole
+  import with nothing applied (`-1`). Missing file / invalid mode →
+  `-1` / `false`.
+- `Database::import_from` parses the other file into a temporary
+  in-memory database: its `_meta` is ignored, `Replace` drops every
+  local table, rows keep their `_id`.
+
+## Name
+
+The project keeps the name **UTinyDB** across the five implementations
+(python/, c/, cpp/, java/, php/): same format on disk, same API
+vocabulary, one README at the root. The C++ headers live in
+`utinydb.hpp` / `utinydb.cpp` — no rename is planned.
+
+## Architecture
+
+```
+utinydb-cpp/
++-- include/
+|   +-- utinydb.hpp         # Public API header (Doxygen reference)
++-- src/
+|   +-- utinydb.cpp         # Core: Doc, Collection, Database
+|   +-- utinydb_json.cpp    # JSON parser/writer
+|   +-- utinydb_index.cpp   # Index engine (keys, unique, rebuild)
+|   +-- utinydb_ops.cpp     # Atomic operations (ops.*)
+|   +-- utinydb_aggregate.cpp # upsert / distinct / group_by
+|   +-- utinydb_csv.cpp     # CSV RFC 4180
++-- tests/
+|   +-- utest.h             # Mini test framework
+|   +-- test_main.cpp       # Test runner (139 tests)
++-- examples/
+|   +-- demo.cpp            # Usage example
++-- Makefile
+```
+
+## C vs C++ API Comparison
+
+| C | C++ |
+|---|-----|
+| `UTinyDB *db = utinydb_open(path)` | `auto db = Database::open(path)` |
+| `UCollection *col = utinydb_collection(db, "users")` | `auto& col = db->collection("users")` |
+| `UDoc *doc = udoc_new()` | `Doc doc;` |
+| `udoc_set_str(doc, "k", "v")` | `doc.set_str("k", "v")` |
+| `uprintf("Hello %s\n", name)` | `println("Hello {}", name)` |
+| `UVec *r = ucol_find(col, q)` | `auto r = col.find(q)` |
+| `ucol_foreach(r, d) { ... }` | `for (auto* d : r) { ... }` |
+| `uvec_free(r); udoc_free(doc); utinydb_close(db)` | RAII (automatic) |
+| `ucol_create_unique_index(...)` | `col.create_unique_index("email")` |
+| `UTINYDB_ERR_CONSTRAINT` | `UniqueError` / `ConstraintError` |
+
 ## Specs
 
 | Feature | Status |
 |---|---|
 | C++17, Prism only (header-only dep) | OK |
-| JSON file storage (human-readable) | OK |
-| CRUD (insert, find, update, delete) | OK |
-| Query by field equality | OK |
-| Auto-incrementing _id | OK |
-| Multiple value types (string, int, double, bool, null) | OK |
-| Auto-save mode | OK |
-| File persistence via std::filesystem | OK |
-| Aggregations (min, max, avg, sum) | OK |
-| In-memory mode (no file) | OK |
-| Export/reload | OK |
-| Range-based for iteration | OK |
-| RAII (no manual free) | OK |
-| Output via Prism (println) | OK |
-| Atomic save (tmp + fsync + rename) | OK |
+| JSON file storage (human-readable, atomic) | OK |
+| CRUD + query operators + sort/limit/offset | OK |
+| Aggregations (min, max, avg, sum, distinct, group_by) | OK |
 | Versioned file format `_meta` (v1), cross-language | OK |
 | `_id` policy: repair, immutability, validation | OK |
+| Field indexes (single/composite/unique, persisted) | OK |
+| Schema + light foreign keys | OK |
+| Hooks, query cache, atomic operations (ops) | OK |
+| CSV RFC 4180 + JSONL + import/export | OK |
 | Predictable state on invalid file (empty database) | OK |
-| 58 tests passing | OK |
-
-## File format & `_id` policy
-
-See [`python/README.md`](../python/README.md) — the format is identical
-across implementations:
-
-* `_meta.version` > `FORMAT_VERSION` → the database loads as empty.
-* Documents with a missing `_id` are repaired (auto-assigned); duplicate or
-  non-positive `_id` → empty database (documented best-effort parsing).
-* `insert()` ignores a user-supplied `_id`; `update()` merges fields but can
-  never change `_id`.
-
-## Concurrency
-
-Single-threaded: no internal locking, unlike a thread-safe wrapper.
-Concurrent access from several threads or processes can corrupt data —
-serialize access yourself (saves are atomic: a reader sees the old or the
-new file, never a torn one).
+| RAII, const-correct API, Prism output | OK |
+| 139 tests passing (incl. ASan/UBSan) | OK |
 
 ## Licence
 

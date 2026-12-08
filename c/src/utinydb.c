@@ -592,15 +592,44 @@ int udoc_equals(const UDoc *a, const UDoc *b)
     return 1;
 }
 
+/* Resolve a query key on a document: dot paths walk into nested
+ * OBJECTS only (python _resolve semantics — list indices are not
+ * reachable from a query). Returns NULL when missing. */
+static const UVal *udoc__resolve(const UDoc *doc, const char *key)
+{
+    const char *seg = key;
+    const UDoc *cur_doc = doc;
+    const UVal *cur_val = NULL;
+    for (;;) {
+        const char *dot = strchr(seg, '.');
+        size_t len = dot ? (size_t)(dot - seg) : strlen(seg);
+        const UField *f = NULL;
+        for (size_t i = 0; i < cur_doc->count; i++) {
+            if (strlen(cur_doc->fields[i].key) == len &&
+                strncmp(cur_doc->fields[i].key, seg, len) == 0) {
+                f = &cur_doc->fields[i];
+                break;
+            }
+        }
+        if (!f) return NULL;
+        cur_val = &f->value;
+        if (!dot) return cur_val;
+        if (cur_val->type != UTDB_OBJECT || !cur_val->obj_val)
+            return NULL;            /* python: dict walk only */
+        cur_doc = cur_val->obj_val;
+        seg = dot + 1;
+    }
+}
+
 int udoc__matches(const UDoc *doc, const UDoc *query)
 {
     if (!query || query->count == 0) return 1;
     if (!doc) return 0;
     for (size_t i = 0; i < query->count; i++) {
         const UField *qf = &query->fields[i];
-        const UField *df = udoc__find_field(doc, qf->key);
-        if (!df) return 0;
-        if (!uval_eq(&df->value, &qf->value)) return 0;
+        const UVal *dv = udoc__resolve(doc, qf->key);
+        if (!dv) return 0;
+        if (!uval_eq(dv, &qf->value)) return 0;
     }
     return 1;
 }
@@ -649,12 +678,18 @@ static UCollection *ucol__new(const char *name, UTinyDB *db)
     col->capacity = UCOL_INIT_CAP;
     col->next_id = 1;
     col->db = db;
+    col->hooks = NULL;
+    col->schema = NULL;
+    col->indexes = NULL;
     return col;
 }
 
 static void ucol__free(UCollection *col)
 {
     if (!col) return;
+    utdb__hooks_free(col);
+    utdb__schema_free(col);
+    utdb__indexes_free(col);
     for (size_t i = 0; i < col->count; i++)
         udoc_free(col->docs[i]);
     utdb__free(col->docs);
@@ -704,13 +739,47 @@ UDoc *ucol_insert(UCollection *col, const UDoc *doc)
     if (!col || !doc) return NULL;
     UCOL_LOCK(col);
     UDoc *clone = udoc_clone(doc);
+    if (utdb__has_hooks(col, UTINYDB_HOOK_BEFORE_INSERT)) {
+        if (utdb__run_before_doc(col, UTINYDB_HOOK_BEFORE_INSERT,
+                                 &clone) != 0) {
+            udoc_free(clone);
+            ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+            UCOL_UNLOCK(col);
+            return NULL;
+        }
+    }
     clone->_id = col->next_id++;
     udoc_set_int(clone, "_id", (long long)clone->_id);
 
+    /* python: hooks -> id -> schema validate -> store. A rejected
+     * insert frees the clone and reports ConstraintError. */
+    if (col->schema &&
+        utdb__schema_validate(col, clone, 1) != 0) {
+        udoc_free(clone);
+        UCOL_UNLOCK(col);
+        return NULL;
+    }
+    /* unique indexes first — python raises BEFORE storing the doc */
+    if (utdb__indexes_before_insert(col, clone) != 0) {
+        udoc_free(clone);
+        UCOL_UNLOCK(col);
+        return NULL;
+    }
+
     ucol__grow(col, col->count + 1);
     col->docs[col->count++] = clone;
+    utdb__indexes_after_insert(col, clone);
+    utdb__cache_invalidate((UTinyDB *)col->db, col->name);
 
     utdb__auto_save((UTinyDB *)col->db);
+    if (utdb__run_after_doc(col, UTINYDB_HOOK_AFTER_INSERT,
+                            clone) != 0) {
+        /* python: after_insert exceptions propagate AFTER the doc
+         * was stored — same here: stored + NULL + ERR_HOOK */
+        ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+        UCOL_UNLOCK(col);
+        return NULL;
+    }
     UCOL_UNLOCK(col);
     return clone;
 }
@@ -733,11 +802,40 @@ int ucol_insert_many(UCollection *col, const UDoc **docs, size_t count)
     for (size_t i = 0; i < count; i++) {
         if (!docs[i]) continue;   /* partial insert: skip invalid entries */
         UDoc *clone = udoc_clone(docs[i]);
+        if (utdb__has_hooks(col, UTINYDB_HOOK_BEFORE_INSERT) &&
+            utdb__run_before_doc(col, UTINYDB_HOOK_BEFORE_INSERT,
+                                 &clone) != 0) {
+            udoc_free(clone);
+            ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+            if (saved_auto) {
+                db->batch_depth--;
+                if (db->dirty && !db->read_only && db->path)
+                    utinydb_save(db);
+            } else {
+                utdb__auto_save(db);
+            }
+            UCOL_UNLOCK(col);
+            return -1;   /* earlier inserts stay (python exception) */
+        }
         clone->_id = col->next_id++;
         udoc_set_int(clone, "_id", (long long)clone->_id);
         ucol__grow(col, col->count + 1);
         col->docs[col->count++] = clone;
+        utdb__cache_invalidate((UTinyDB *)col->db, col->name);
         inserted++;
+        if (utdb__run_after_doc(col, UTINYDB_HOOK_AFTER_INSERT,
+                                clone) != 0) {
+            ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+            if (saved_auto) {
+                db->batch_depth--;
+                if (db->dirty && !db->read_only && db->path)
+                    utinydb_save(db);
+            } else {
+                utdb__auto_save(db);
+            }
+            UCOL_UNLOCK(col);
+            return -1;
+        }
     }
     if (saved_auto) {
         db->batch_depth--;
@@ -809,10 +907,19 @@ UDoc *ucol_find_one(const UCollection *col, const UDoc *query)
     if (!col) return NULL;
     UCOL_LOCK(col);
     UDoc *found = NULL;
-    for (size_t i = 0; i < col->count; i++) {
-        if (udoc__matches(col->docs[i], query)) {
-            found = col->docs[i];
-            break;
+    UVec *cand = NULL;
+    if (query && utdb__index_lookup((UCollection *)col, query, &cand)) {
+        /* index answered — python _find_raw (re-filter: matches() */
+        for (int k = 0; k < uvec_size(cand); k++) {
+            UDoc *d = *(UDoc **)uvec_get(cand, k);
+            if (udoc__matches(d, query)) { found = d; break; }
+        }
+    } else {
+        for (size_t i = 0; i < col->count; i++) {
+            if (udoc__matches(col->docs[i], query)) {
+                found = col->docs[i];
+                break;
+            }
         }
     }
     UCOL_UNLOCK(col);
@@ -824,10 +931,29 @@ UVec *ucol_find(const UCollection *col, const UDoc *query)
     UVec *results = uvec_new(sizeof(UDoc *));
     if (!col) return results;
     UCOL_LOCK(col);
-    for (size_t i = 0; i < col->count; i++) {
-        if (udoc__matches(col->docs[i], query))
-            uvec_add(results, &col->docs[i]);
+    UTinyDB *db = (UTinyDB *)col->db;
+    /* Query cache (python find() parity): only document conditions
+     * are cached — NULL = find_all mirrors python's non-dict
+     * condition (never cached). */
+    if (query && db && utdb__cache_get(db, col->name, query, results)) {
+        UCOL_UNLOCK(col);
+        return results;
     }
+    UVec *cand = NULL;
+    if (query && utdb__index_lookup((UCollection *)col, query, &cand)) {
+        /* index answered — python _find_raw (re-filter: matches()) */
+        for (int k = 0; k < uvec_size(cand); k++) {
+            UDoc *d = *(UDoc **)uvec_get(cand, k);
+            if (udoc__matches(d, query)) uvec_add(results, &d);
+        }
+    } else {
+        for (size_t i = 0; i < col->count; i++) {
+            if (udoc__matches(col->docs[i], query))
+                uvec_add(results, &col->docs[i]);
+        }
+    }
+    if (query)
+        utdb__cache_put(db, col->name, query, results);
     UCOL_UNLOCK(col);
     return results;
 }
@@ -891,6 +1017,47 @@ static void udoc__merge(UDoc *target, const UDoc *data)
     }
 }
 
+/* Per-document update with hooks (python _apply_update):
+ * before_update may transform the payload, after_update observes the
+ * committed doc. Returns 0 = ok, non-zero = abort (ERR_HOOK set). */
+static int ucol__apply_update(UCollection *col, UDoc *doc,
+                              const UDoc *data)
+{
+    UDoc *payload = (UDoc *)data;
+    int owned = 0;
+    if (utdb__has_hooks(col, UTINYDB_HOOK_BEFORE_UPDATE)) {
+        payload = udoc_clone(data);
+        owned = 1;
+        if (utdb__run_before_doc(col, UTINYDB_HOOK_BEFORE_UPDATE,
+                                 &payload) != 0) {
+            udoc_free(payload);
+            if (col->db) col->db->last_error = UTINYDB_ERR_HOOK;
+            return -1;
+        }
+    }
+    /* schema: python validates the candidate — no half-applied
+     * update. Validate a prospective copy, then commit. */
+    if (col->schema) {
+        UDoc *cand = udoc_clone(doc);
+        udoc__merge(cand, payload);
+        int rc = utdb__schema_validate(col, cand, 0);
+        udoc_free(cand);
+        if (rc != 0) {
+            if (owned) udoc_free(payload);
+            UCOL_UNLOCK(col);
+            return -1;
+        }
+    }
+    udoc__merge(doc, payload);
+    if (owned) udoc_free(payload);
+    utdb__cache_invalidate((UTinyDB *)col->db, col->name);
+    if (utdb__run_after_doc(col, UTINYDB_HOOK_AFTER_UPDATE, doc) != 0) {
+        if (col->db) col->db->last_error = UTINYDB_ERR_HOOK;
+        return -1;
+    }
+    return 0;
+}
+
 int ucol_update(UCollection *col, const UDoc *query, const UDoc *data)
 {
     if (!col || !data) {
@@ -901,11 +1068,21 @@ int ucol_update(UCollection *col, const UDoc *query, const UDoc *data)
     int updated = 0;
     for (size_t i = 0; i < col->count; i++) {
         if (udoc__matches(col->docs[i], query)) {
-            udoc__merge(col->docs[i], data);
+            if (ucol__apply_update(col, col->docs[i], data) != 0) {
+                if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+                UCOL_UNLOCK(col);
+                return -1;   /* earlier docs stay committed */
+            }
             updated++;
         }
     }
-    if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+    if (updated > 0) {
+        if (utdb__indexes_rebuild(col) != 0) {
+            UCOL_UNLOCK(col);
+            return -1;   /* docs stay committed (python) */
+        }
+        utdb__auto_save((UTinyDB *)col->db);
+    }
     UCOL_UNLOCK(col);
     return updated;
 }
@@ -922,7 +1099,14 @@ int ucol_update_by_id(UCollection *col, int id, const UDoc *data)
         UCOL_UNLOCK(col);
         return 0;
     }
-    udoc__merge(doc, data);
+    if (ucol__apply_update(col, doc, data) != 0) {
+        UCOL_UNLOCK(col);
+        return -1;
+    }
+    if (utdb__indexes_rebuild(col) != 0) {
+        UCOL_UNLOCK(col);
+        return -1;
+    }
     utdb__auto_save((UTinyDB *)col->db);
     UCOL_UNLOCK(col);
     return 1;
@@ -935,11 +1119,21 @@ int ucol_update_where(UCollection *col, const UQuery *q, const UDoc *data)
     int updated = 0;
     for (size_t i = 0; i < col->count; i++) {
         if (uq_matches(q, col->docs[i])) {
-            udoc__merge(col->docs[i], data);
+            if (ucol__apply_update(col, col->docs[i], data) != 0) {
+                if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+                UCOL_UNLOCK(col);
+                return -1;
+            }
             updated++;
         }
     }
-    if (updated > 0) utdb__auto_save((UTinyDB *)col->db);
+    if (updated > 0) {
+        if (utdb__indexes_rebuild(col) != 0) {
+            UCOL_UNLOCK(col);
+            return -1;
+        }
+        utdb__auto_save((UTinyDB *)col->db);
+    }
     UCOL_UNLOCK(col);
     return updated;
 }
@@ -954,11 +1148,31 @@ int ucol_delete(UCollection *col, const UDoc *query)
     size_t i = 0;
     while (i < col->count) {
         if (udoc__matches(col->docs[i], query)) {
-            udoc_free(col->docs[i]);
+            if (utdb__run_after_doc(col, UTINYDB_HOOK_BEFORE_DELETE,
+                                    col->docs[i]) != 0) {
+                if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                UCOL_UNLOCK(col);
+                return -1;   /* earlier deletions stay (python) */
+            }
+            UDoc *victim = col->docs[i];
             for (size_t j = i; j + 1 < col->count; j++)
                 col->docs[j] = col->docs[j + 1];
             col->count--;
+            utdb__indexes_remove(col, victim);
             deleted++;
+            utdb__cache_invalidate((UTinyDB *)col->db, col->name);
+            /* python: after_delete receives the removed-but-alive
+             * dict — run it on the victim, then free */
+            int hook_rc = utdb__run_after_doc(
+                col, UTINYDB_HOOK_AFTER_DELETE, victim);
+            udoc_free(victim);
+            if (hook_rc != 0) {
+                if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                UCOL_UNLOCK(col);
+                return -1;
+            }
         } else {
             i++;
         }
@@ -976,11 +1190,29 @@ int ucol_delete_where(UCollection *col, const UQuery *q)
     size_t i = 0;
     while (i < col->count) {
         if (uq_matches(q, col->docs[i])) {
-            udoc_free(col->docs[i]);
+            if (utdb__run_after_doc(col, UTINYDB_HOOK_BEFORE_DELETE,
+                                    col->docs[i]) != 0) {
+                if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                UCOL_UNLOCK(col);
+                return -1;
+            }
+            UDoc *victim = col->docs[i];
             for (size_t j = i; j + 1 < col->count; j++)
                 col->docs[j] = col->docs[j + 1];
             col->count--;
+            utdb__indexes_remove(col, victim);
             deleted++;
+            utdb__cache_invalidate((UTinyDB *)col->db, col->name);
+            int hook_rc = utdb__run_after_doc(
+                col, UTINYDB_HOOK_AFTER_DELETE, victim);
+            udoc_free(victim);
+            if (hook_rc != 0) {
+                if (deleted > 0) utdb__auto_save((UTinyDB *)col->db);
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                UCOL_UNLOCK(col);
+                return -1;
+            }
         } else {
             i++;
         }
@@ -996,12 +1228,27 @@ int ucol_delete_by_id(UCollection *col, int id)
     UCOL_LOCK(col);
     for (size_t i = 0; i < col->count; i++) {
         if (col->docs[i]->_id == id) {
-            udoc_free(col->docs[i]);
+            if (utdb__run_after_doc(col, UTINYDB_HOOK_BEFORE_DELETE,
+                                    col->docs[i]) != 0) {
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                UCOL_UNLOCK(col);
+                return -1;
+            }
+            UDoc *victim = col->docs[i];
             for (size_t j = i; j + 1 < col->count; j++)
                 col->docs[j] = col->docs[j + 1];
             col->count--;
+            utdb__indexes_remove(col, victim);
+            utdb__cache_invalidate((UTinyDB *)col->db, col->name);
+            int hook_rc = utdb__run_after_doc(
+                col, UTINYDB_HOOK_AFTER_DELETE, victim);
+            udoc_free(victim);
             utdb__auto_save((UTinyDB *)col->db);
             UCOL_UNLOCK(col);
+            if (hook_rc != 0) {
+                ((UTinyDB *)col->db)->last_error = UTINYDB_ERR_HOOK;
+                return -1;
+            }
             return 1;
         }
     }
@@ -1020,6 +1267,8 @@ int ucol_clear(UCollection *col)
     for (size_t i = 0; i < col->count; i++)
         udoc_free(col->docs[i]);
     col->count = 0;
+    utdb__indexes_clear(col);
+    utdb__cache_invalidate((UTinyDB *)col->db, col->name);
     utdb__auto_save((UTinyDB *)col->db);
     UCOL_UNLOCK(col);
     return 1;
@@ -1181,6 +1430,8 @@ const char *utinydb_strerror(int code)
         case UTINYDB_ERR_VERSION:  return "file format version not supported by this build";
         case UTINYDB_ERR_MEMORY:   return "out of memory";
         case UTINYDB_ERR_READONLY: return "database opened read-only";
+        case UTINYDB_ERR_CONSTRAINT: return "constraint violated (immutable field)";
+        case UTINYDB_ERR_HOOK:      return "a hook aborted the operation";
         default:                   return "unknown error";
     }
 }
@@ -1298,6 +1549,9 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
     db->max_file_bytes = opts->max_file_bytes > 0
         ? opts->max_file_bytes : UTINYDB_DEFAULT_MAX_FILE_BYTES;
     db->last_error = UTINYDB_OK;
+    db->query_cache = NULL;
+    db->meta_indexes = NULL;
+    db->meta_index_count = 0;
 #ifdef UTINYDB_THREAD_SAFE
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
@@ -1314,6 +1568,7 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
         if (fsz > db->max_file_bytes) {
             db->last_error = UTINYDB_ERR_IO;
             utdb__clear_collections(db);
+            utdb__meta_indexes_free(db);
 #ifdef UTINYDB_THREAD_SAFE
             pthread_mutex_destroy(&db->mutex);
 #endif
@@ -1326,6 +1581,7 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
         if (!json) {
             db->last_error = UTINYDB_ERR_IO;
             utdb__clear_collections(db);
+            utdb__meta_indexes_free(db);
 #ifdef UTINYDB_THREAD_SAFE
             pthread_mutex_destroy(&db->mutex);
 #endif
@@ -1338,6 +1594,7 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
             if (!utinydb__json_parse(db, json)) {
                 free(json);   /* uio buffer: libc free */   /* uio buffer: libc free, not the hook */
                 utdb__clear_collections(db);
+                utdb__meta_indexes_free(db);
 #ifdef UTINYDB_THREAD_SAFE
                 pthread_mutex_destroy(&db->mutex);
 #endif
@@ -1380,6 +1637,8 @@ int utinydb_close(UTinyDB *db)
     if (db->path && db->dirty && !db->read_only)
         ok = utinydb_save(db);
     utdb__clear_collections(db);
+    utdb__cache_free(db);
+    utdb__meta_indexes_free(db);
     utdb__unlock(db);
 #ifdef UTINYDB_THREAD_SAFE
     pthread_mutex_destroy(&db->mutex);
@@ -1449,11 +1708,13 @@ int utinydb_reload(UTinyDB *db)
     if (!ok) {
         /* predictable state on failure: empty database + error code */
         utdb__clear_collections(db);
+        utdb__cache_invalidate(db, NULL);
         utdb__unlock(db);
         return 0; /* last_error set by the parser */
     }
     db->last_error = UTINYDB_OK;
     db->dirty = 0;
+    utdb__cache_invalidate(db, NULL);
     utdb__unlock(db);
     return 1;
 }
@@ -1629,6 +1890,7 @@ int utinydb_drop(UTinyDB *db, const char *name)
             for (size_t j = i; j + 1 < db->col_count; j++)
                 db->collections[j] = db->collections[j + 1];
             db->col_count--;
+        utdb__cache_invalidate(db, name);
             utdb__auto_save(db);
             utdb__unlock(db);
             return 1; /* existed */

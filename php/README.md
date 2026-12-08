@@ -1,9 +1,36 @@
 # UTinyDB — PHP
 
-Lightweight JSON document database in PHP, same file format and API
+Lightweight JSON document database in PHP 8.1+, same file format and API
 vocabulary as the [Python](../python/), [C](../c/), [C++](../cpp/) and
 [Java](../java/) builds. **Zero dependencies** — no Composer, no
 extensions beyond the standard library.
+
+```bash
+cd php
+make test      # run the suite (129 tests)
+make demo      # runnable tour of the API
+make bench     # micro-benchmark
+make lint      # syntax-check every file
+make clean
+```
+
+Documentation style: **PHPDoc DocBlocks** (one-sentence summary, blank
+line, optional description, then `@param` / `@return` / `@throws` —
+the phpDocumentor/Symfony convention: native types first, PHPDoc only
+where it adds information). This README is the narrative reference:
+error policy, ownership rules and per-feature guides.
+
+## Contents
+
+1. [Dependencies](#dependencies) · [Quick start](#quick-start)
+2. [API](#api)
+   - [Database](#database) · [Error policy](#error-policy-one-rule-per-situation)
+   - [Collections](#collections) · [Documents](#documents-doc) · [CRUD](#crud)
+   - [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
+   - [Query cache](#query-cache) · [Indexes](#indexes) · [Atomic operations](#atomic-operations)
+3. [File format & `_id` policy](#file-format--id-policy) · [Concurrency](#concurrency)
+4. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Benchmarks](#benchmarks)
+5. [Limits](#limits--what-this-is-not-for) · [Licence](#licence)
 
 ## Dependencies
 
@@ -41,13 +68,14 @@ $top = $users->find(new Doc(), (new FindOptions())->sortBy('age')->limit(10));
 $db->close();                               // flush (also automatic on destruct)
 ```
 
-```bash
-cd php
-make test      # run the suite (73 tests)
-make demo      # runnable tour of the API
-make bench     # micro-benchmark
-make lint      # syntax-check every file
-make clean
+The JSON file is human-readable and versioned (identical across the
+five implementations):
+
+```json
+{
+  "_meta": { "version": 1 },
+  "users": [ { "_id": 1, "name": "Alice", "age": 30 } ]
+}
 ```
 
 ## API
@@ -73,7 +101,7 @@ $db->lastSaveOk();      // status of the last save/compact
 $db->close();           // flush + release (idempotent; also on __destruct)
 ```
 
-### Collections
+**Collections**
 
 ```php
 $users = $db->collection('users');          // CREATES on first use
@@ -88,6 +116,29 @@ $db->collectionCount();
 anything else makes `collection()` throw `InvalidArgumentException`;
 the JSON parser rejects them as a parse error instead of throwing.
 `_meta` is reserved for the file format.
+
+### Error policy (one rule per situation)
+
+| Situation | Behaviour |
+|---|---|
+| empty / `_meta` / invalid-charset collection name | throws `InvalidArgumentException` |
+| `requireCollection()` on a missing name | throws `OutOfBoundsException` |
+| `open()` — path unusable (directory, missing parent dir, unreadable, bigger than `maxFileBytes`) | returns `null` |
+| `open()` — invalid **content** (bad JSON / bad version / bad `_id`) | loads as an **empty** database (best-effort, documented) |
+| `save()` / `reload()` / `exportTo()` / `compact()` / `endBatch()` | `bool`, never throw (I/O error, disk full, permission denied, read-only refusal → `false`) |
+| auto-save failure (incl. `__destruct`) | silent by design; check `save()` / `lastSaveOk()` in normal flow |
+| Schema / FK violation on insert or update | throws `ConstraintError` (`\RuntimeException`) |
+
+```php
+use UtinyDB\ConstraintError;
+
+try {
+    $users->schema(['email' => ['type' => 'str', 'required' => true]]);
+    $users->insert(new Doc());              // missing required email
+} catch (ConstraintError $e) {
+    // schema / FK violations share this type
+}
+```
 
 ### Documents (Doc)
 
@@ -160,6 +211,8 @@ $users->clear();
 // Aggregations
 $users->minInt('age'); $users->maxInt('age');
 $users->avg('age');    $users->sumInt('age');
+$users->distinct('role');
+$users->groupBy('dept', $query, count: true);
 ```
 
 **Ownership & mutation:** `find()` returns a fresh array of **live
@@ -169,16 +222,162 @@ the C++/Java builds) — prefer `update()` for writes. Handles are
 invalidated by `remove()`, `clear()`, `reload()`, `drop()`. The array
 returned by `fields()` is a value copy (PHP semantics).
 
-### Error policy (one rule per situation)
+### Schema + foreign keys
 
-| Situation | Behaviour |
-|---|---|
-| empty / `_meta` / invalid-charset collection name | throws `InvalidArgumentException` |
-| `requireCollection()` on a missing name | throws `OutOfBoundsException` |
-| `open()` — path unusable (directory, missing parent dir, unreadable, bigger than `maxFileBytes`) | returns `null` |
-| `open()` — invalid **content** (bad JSON / bad version / bad `_id`) | loads as an **empty** database (best-effort, documented) |
-| `save()` / `reload()` / `exportTo()` / `compact()` / `endBatch()` | `bool`, never throw (I/O error, disk full, permission denied, read-only refusal → `false`) |
-| auto-save failure (incl. `__destruct`) | silent by design; check `save()` / `lastSaveOk()` in normal flow |
+Optional per-collection validation (python `schema.py` parity), off
+by default — the spec **is** the python dict:
+
+```php
+$users->schema([
+    'age'   => 'int',
+    'name'  => ['type' => 'str', 'required' => true],
+    'plan'  => ['type' => 'str', 'default' => 'free'],
+    'role'  => ['in' => ['admin', 'user']],
+    'score' => ['type' => ['int', 'float']],
+    'age2'  => ['type' => 'int',
+                'check' => fn($v) => $v >= 0 && $v <= 150],
+]);
+$players->foreignKey('team', 'teams', 'code');   // '_id' default
+$fields = $users->schemaFields();
+```
+
+Rules (python `FieldRule`):
+
+- `required` — missing/None value rejected on insert (default false).
+- `default` — applied **on insert only** (never back-fills on
+  update) and checked against the type at declaration.
+- type — `bool` is **not** accepted for `int` fields; `int` **is**
+  accepted for `float` fields (documented strictness).
+- `in` — value must be one of the listed values.
+- `check` — arbitrary predicate, must return true.
+
+Foreign keys are validated on **insert/update only** — no cascade, no
+referential repair on delete ("light FK"): a value must exist in
+`refCollection.refField` (default `_id`); null/absent is allowed.
+
+Schemas are **session-level**: they are not persisted in the file
+format (reopening a database requires re-declaring them).
+
+Violations throw `ConstraintError`.
+
+### Hooks (before/after)
+
+Per-collection middleware (`HookManager` python parity): callbacks
+fire in registration order around `insert`, `update` and `remove`.
+
+```php
+$users->before('insert', function (Doc $d): ?Doc {
+    $d->setStr('status', 'active');
+    return null;                 // or a Doc to substitute it
+});
+$users->after('insert', function (Doc $d) { /* observe */ });
+$users->beforeUpdateOps(function (array $ops) { /* read-only */ });
+```
+
+- `before('delete')` return value is discarded (python ignores it
+  too) — in-place mutations still apply. `after_*` observe only.
+- **Throwing from a hook aborts the operation**; work already
+  committed earlier in the same call stays committed (python
+  exceptions propagate the same way).
+- The ops path (`updateOps`) runs `beforeUpdateOps` (read-only
+  list) plus `afterUpdate` per document.
+- `clear()` does not fire delete hooks (python's `clear()` either).
+
+### Query cache
+
+Optional LRU result cache (`QueryCache` python parity), off by
+default.
+
+```php
+$cache = $db->enableQueryCache(128);  // < 1 throws
+$h = $cache->hits(); $m = $cache->misses();
+$n = $cache->size();
+$db->disableQueryCache();            // keeps entries + counters
+$cache->clear();
+$db->invalidateCache('users');       // null = everything
+```
+
+`find(Doc)` / `find(Doc, FindOptions)` are cached; `findAll()` is
+not.
+
+- Only **document conditions** are cached; the fluent builder path is
+  never cached (python's fluent `Query` has no stable key).
+- Key = (collection, condition, options): any `FindOptions` change
+  (sort/limit/offset) is a separate entry.
+- LRU eviction beyond `maxSize` (>= 1, else error); `disable`
+  keeps entries **and** hit/miss counters (python parity).
+- Entries **borrow the live handles** `find()` already returns and
+  are invalidated by every mutation of the affected collection —
+  a hit is always exactly what a fresh find would return.
+
+### Indexes
+
+Per-collection field indexes (python `index.py` parity), **persisted
+in `_meta.indexes`** and rebuilt eagerly at open. Indexes are
+*named* (python parity); the names are not part of the file format.
+
+```php
+$users = $db->collection('users');
+$users->createIndex('by_email', ['email']);        // non-unique
+$users->createUniqueIndex('by_email', ['email']);  // unique
+$users->createIndex('by_city_age', ['city', 'age']);   // composite
+$users->createIndex('by_views', ['counters.views']);   // dot path
+
+$infos = $users->indexes();        // list<IndexInfo> (name, fields, unique)
+$users->dropIndex('by_email');     // unknown = false
+
+$q = new Doc();
+$q->setStr('email', 'a@x');
+$users->find($q);                  // accelerated automatically
+```
+
+Semantics (identical in Python / C / C++ / Java):
+
+* **Key** = canonical tuple of the field values **in declaration
+  order**; dot paths walk into nested objects; a missing field is a
+  distinct sentinel (never equal to null). Numbers are canonical
+  (`5` ≡ `5.0`) so int/double lookups match.
+* **Unique**: a second document with the same key throws
+  `UniqueError` — checked **before** the document is stored, so a
+  failed insert never mutates the collection. Creating a unique index
+  over data that already violates it throws and the index is **not
+  stored**. `UniqueError extends ConstraintError` (python
+  `UniqueError < ConstraintError`).
+* Maintenance: insert checks unique first then appends; update
+  rebuilds after commit; remove deletes the old key; `clear()` resets
+  the whole index.
+* **Persistence**: the writer emits `_meta.indexes` in the shared
+  C/Java file shape (`{col: [{fields, unique}]}` — names are
+  regenerated as `idx_N` at open); a restore violation makes
+  `Database::open()` fall back to an **empty database** (documented
+  policy, same as C++/Java).
+* `find()`/`findOne()` use the index automatically when the condition
+  covers the declared fields (single-field: exact key; composite:
+  same field set — resolved in declaration order), then re-filter
+  with the normal matcher.
+
+### Atomic operations
+
+MongoDB-style update operators (`ops.*` python parity), applied in
+order; validation runs before anything is committed:
+
+```php
+use UtinyDB\Op;
+
+$ops = [
+    Op::set('role', 'admin'),
+    Op::unset('temp'),
+    Op::increment('score', 10),
+    Op::push('tags', 'vip'),
+    Op::renameField('name', 'full_name'),
+];
+$n = $users->updateOps($query, $ops);        // dot paths work
+$ok = $users->updateByIdOps($id, $ops);
+```
+
+Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
+`addToSet`, `min`, `max`, `toggle`, `currentTimestamp`, `removeField`,
+`renameField` (13, one per language).
 
 ## File format & `_id` policy
 
@@ -187,7 +386,7 @@ Identical to the other implementations:
 ```json
 {
   "_meta": { "version": 1 },
-  "users": [ {"_id": 1, "name": "Alice"} ],
+  "users": [ { "_id": 1, "name": "Alice" } ],
   "logs": []
 }
 ```
@@ -210,24 +409,6 @@ Single-threaded: no internal locking. Do not use one `Database` from
 several threads (PHP's usual request model makes this a non-issue).
 Multi-process access is NOT supported (last writer wins); saves are
 atomic so a reader never sees a torn file.
-
-## Benchmarks
-
-```bash
-make bench
-```
-
-Illustrative numbers — measured under **PHP-WASM** (this sandbox has
-no native PHP binary), so native PHP will be significantly faster:
-
-| Operation | Throughput (PHP-WASM) |
-|---|---|
-| `insert` 1k (auto-save off) | ~250 k docs/s |
-| `insert` 10k (auto-save off) | ~100 k docs/s |
-| `insertMany` (one save) | ~350 k docs/s |
-| `find` (match on field) | ~6 ms/query (linear scan) |
-| `save` (atomic, 10 k docs) | ~130 ms |
-| `reload` (10 k docs) | slow under WASM I/O |
 
 ## CSV (RFC 4180)
 
@@ -258,6 +439,47 @@ values in `[1, 2^31-1]` are preserved.
 
 **Limits**: no delimiter sniffing, no `#` comments, header required at
 import, single-byte delimiter.
+
+## JSON Lines (JSONL)
+
+One JSON document per line (`utdb-jsonl` spec v1 — identical in all five
+builds): a compact, stream-friendly export, plus row-level import with
+`_id` preservation (python `to_jsonl` / `from_jsonl`).
+
+```php
+$ok = $users->toJsonl('users.jsonl');
+$n  = $users->fromJsonl('users.jsonl', 'merge', true);
+$rc = $db->importFrom('backup.json', 'replace');
+```
+
+- `$mode` is the python string: `'merge'` (skip existing `_id`),
+  `'upsert'` (update by `_id`), `'replace'` (clear target first).
+- `$preserveId` keeps a valid positive integer `_id` from the row
+  (`nextId` bumped past it); anything else gets an auto id.
+- Blank lines are skipped; an invalid JSON line aborts the whole
+  import with nothing applied (`-1`). Missing file / invalid mode →
+  `-1` / `false`.
+- `Database::importFrom` parses the other file into a temporary
+  in-memory database: its `_meta` is ignored, `'replace'` drops every
+  local table, rows keep their `_id`.
+
+## Benchmarks
+
+```bash
+make bench
+```
+
+Illustrative numbers — measured under **PHP-WASM** (this sandbox has
+no native PHP binary), so native PHP will be significantly faster:
+
+| Operation | Throughput (PHP-WASM) |
+|---|---|
+| `insert` 1k (auto-save off) | ~250 k docs/s |
+| `insert` 10k (auto-save off) | ~100 k docs/s |
+| `insertMany` (one save) | ~350 k docs/s |
+| `find` (match on field) | ~6 ms/query (linear scan) |
+| `save` (atomic, 10 k docs) | ~130 ms |
+| `reload` (10 k docs) | slow under WASM I/O |
 
 ## Limits — what this is NOT for
 

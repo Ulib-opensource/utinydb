@@ -101,6 +101,87 @@ public final class TestMain {
         UTest.run("testCsvFixtureInjectionRfc4180", TestCsv::testCsvFixtureInjectionRfc4180);
         UTest.run("testCsvWriteMatchesReader", TestCsv::testCsvWriteMatchesReader);
 
+        UTest.run("testUpsert", TestAgg::testUpsert);
+        UTest.run("testDistinct", TestAgg::testDistinct);
+        UTest.run("testGroupBy", TestAgg::testGroupBy);
+        UTest.run("testAliases", TestAgg::testAliases);
+
+        UTest.run("testNestedParse", TestNested::testNestedParse);
+        UTest.run("testNestedRoundtrip", TestNested::testNestedRoundtrip);
+        UTest.run("testNestedQuery", TestNested::testNestedQuery);
+        UTest.run("testNestedCopy", TestNested::testNestedCopy);
+        UTest.run("testNestedCsv", TestNested::testNestedCsv);
+
+        UTest.run("testOpsIncrementDecrement", TestOps::testOpsIncrementDecrement);
+        UTest.run("testOpsSetUnset", TestOps::testOpsSetUnset);
+        UTest.run("testOpsPushPullAdd", TestOps::testOpsPushPullAdd);
+        UTest.run("testOpsMinMaxToggle", TestOps::testOpsMinMaxToggle);
+        UTest.run("testOpsTimestampRenameRemove", TestOps::testOpsTimestampRenameRemove);
+        UTest.run("testOpsIdImmutable", TestOps::testOpsIdImmutable);
+        UTest.run("testOpsUpdateById", TestOps::testOpsUpdateById);
+
+        section("JSONL + import");
+        UTest.run("testJsonlRoundtrip", TestJsonl::testJsonlRoundtrip);
+        UTest.run("testJsonlModes", TestJsonl::testJsonlModes);
+        UTest.run("testJsonlErrors", TestJsonl::testJsonlErrors);
+        UTest.run("testJsonlPreserveId", TestJsonl::testJsonlPreserveId);
+        UTest.run("testImportFrom", TestJsonl::testImportFrom);
+
+        section("Hooks");
+        UTest.run("testHooksBeforeInsert", TestHooks::testHooksBeforeInsert);
+        UTest.run("testHooksAfterInsert", TestHooks::testHooksAfterInsert);
+        UTest.run("testHooksBeforeUpdate", TestHooks::testHooksBeforeUpdate);
+        UTest.run("testHooksRejectInsert", TestHooks::testHooksRejectInsert);
+        UTest.run("testHooksRejectUpdate", TestHooks::testHooksRejectUpdate);
+        UTest.run("testHooksReplacePayload", TestHooks::testHooksReplacePayload);
+        UTest.run("testHooksDelete", TestHooks::testHooksDelete);
+        UTest.run("testHooksOps", TestHooks::testHooksOps);
+        UTest.run("testHooksOrder", TestHooks::testHooksOrder);
+        UTest.run("testHooksByIdPaths", TestHooks::testHooksByIdPaths);
+
+        section("Query cache");
+        /* Schema + foreign keys */
+        UTest.run("testSchemaRequired", TestSchema::testRequired);
+        UTest.run("testSchemaType", TestSchema::testType);
+        UTest.run("testSchemaBoolNotInt", TestSchema::testBoolNotAcceptedForInt);
+        UTest.run("testSchemaIntForDouble", TestSchema::testIntAcceptedForDoubleField);
+        UTest.run("testSchemaAllowed", TestSchema::testAllowedValues);
+        UTest.run("testSchemaDefaultInsert", TestSchema::testDefaultAppliedOnInsert);
+        UTest.run("testSchemaDefaultNoUpdate", TestSchema::testDefaultNotAppliedOnUpdate);
+        UTest.run("testSchemaCheck", TestSchema::testCheckFunction);
+        UTest.run("testSchemaOnUpdate", TestSchema::testValidationOnUpdate);
+        UTest.run("testSchemaUpdateIntact", TestSchema::testFailedUpdateLeavesDocIntact);
+        UTest.run("testSchemaSession", TestSchema::testSchemaIsSessionLevel);
+        UTest.run("testSchemaBadDefault", TestSchema::testBadDefaultRejected);
+        UTest.run("testSchemaFkOk", TestSchema::testFkOk);
+        UTest.run("testSchemaFkMissing", TestSchema::testFkMissingRef);
+        UTest.run("testSchemaFkNone", TestSchema::testFkNoneAllowed);
+        UTest.run("testSchemaFkId", TestSchema::testFkDefaultRefsId);
+        UTest.run("testSchemaFkUpdate", TestSchema::testFkValidatedOnUpdate);
+        UTest.run("testCacheHit", TestCache::testCacheHit);
+        UTest.run("testInvalidation", TestCache::testInvalidation);
+        UTest.run("testInvalidationScoped", TestCache::testInvalidationScoped);
+        UTest.run("testDisableEnable", TestCache::testDisableEnable);
+        UTest.run("testSizeBound", TestCache::testSizeBound);
+        UTest.run("testOptionsPartOfKey", TestCache::testOptionsPartOfKey);
+        UTest.run("testFindAllNotCached", TestCache::testFindAllNotCached);
+        UTest.run("testClearAndDrop", TestCache::testClearAndDrop);
+
+        section("Indexes");
+        UTest.run("testCreateIndex", TestIndex::testCreateIndex);
+        UTest.run("testIndexFind", TestIndex::testIndexFind);
+        UTest.run("testUniqueIndex", TestIndex::testUniqueIndex);
+        UTest.run("testDropIndex", TestIndex::testDropIndex);
+        UTest.run("testCompositeIndex", TestIndex::testCompositeIndex);
+        UTest.run("testIndexSameResults", TestIndex::testIndexSameResults);
+        UTest.run("testUniqueIsConstraintError", TestIndex::testUniqueIsConstraintError);
+        UTest.run("testUniqueIndexOnExistingData", TestIndex::testUniqueIndexOnExistingData);
+        UTest.run("testUniqueSurvivesReload", TestIndex::testUniqueSurvivesReload);
+        UTest.run("testManualUniqueViolationDetectedOnReload", TestIndex::testManualUniqueViolationDetectedOnReload);
+        UTest.run("testIndexOnNestedField", TestIndex::testIndexOnNestedField);
+        UTest.run("testExportIncludesMeta", TestIndex::testExportIncludesMeta);
+        UTest.run("testImportMergeKeepsLocal", TestIndex::testImportMergeKeepsLocal);
+
         int failures = UTest.summary();
         System.exit(failures == 0 ? 0 : 1);
     }

@@ -528,9 +528,149 @@ static void jp_skip_value(JParser *p)
     }
 }
 
+/* Parse the _meta.indexes registry:
+ *   {"users": [{"fields": ["email"], "unique": true}], ...}
+ * Appends specs to db (consumed later by utdb__indexes_restore). */
+static int jp_parse_meta_indexes(JParser *p, UTinyDB *db)
+{
+    if (!jp_expect(p, '{')) return 0;
+    if (!jp_enter(p)) return 0;
+    if (jp_peek(p) == '}') { p->pos++; jp_leave(p); return 1; }
+    for (;;) {
+        char *col_name = NULL;
+        if (!jp_parse_string(p, &col_name)) { jp_leave(p); return 0; }
+        if (!jp_expect(p, ':') || !jp_expect(p, '[')) {
+            utdb__free(col_name);
+            jp_leave(p);
+            return 0;
+        }
+        if (!jp_enter(p)) { utdb__free(col_name); return 0; }
+        if (jp_peek(p) != ']') {
+            for (;;) {
+                if (!jp_expect(p, '{') || !jp_enter(p)) {
+                    utdb__free(col_name);
+                    jp_leave(p);
+                    jp_leave(p);
+                    return 0;
+                }
+                char **fields = NULL;
+                size_t n_fields = 0;
+                int unique = 0;
+                int spec_ok = 1;
+                if (jp_peek(p) != '}') {
+                    for (;;) {
+                        char *k = NULL;
+                        if (!jp_parse_string(p, &k) ||
+                            !jp_expect(p, ':')) {
+                            utdb__free(k);
+                            spec_ok = 0;
+                            break;
+                        }
+                        if (strcmp(k, "fields") == 0) {
+                            utdb__free(k);
+                            if (!jp_expect(p, '[')) { spec_ok = 0; break; }
+                            if (!jp_enter(p)) { spec_ok = 0; break; }
+                            if (jp_peek(p) != ']') {
+                                for (;;) {
+                                    char *f = NULL;
+                                    if (!jp_parse_string(p, &f)) {
+                                        spec_ok = 0;
+                                        break;
+                                    }
+                                    fields = (char **)utdb__realloc(
+                                        fields, sizeof(char *) *
+                                                (n_fields + 1));
+                                    fields[n_fields++] = f;
+                                    if (jp_peek(p) == ',') {
+                                        p->pos++;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            {
+                                int arr_ok = jp_expect(p, ']');
+                                jp_leave(p);   /* fields array */
+                                if (!spec_ok || !arr_ok) {
+                                    spec_ok = 0;
+                                    break;
+                                }
+                            }
+                        } else if (strcmp(k, "unique") == 0) {
+                            utdb__free(k);
+                            if (jp_peek(p) == 't') {
+                                if (!jp_expect_lit(p, "true", 4))
+                                    { spec_ok = 0; break; }
+                                unique = 1;
+                            } else if (jp_peek(p) == 'f') {
+                                if (!jp_expect_lit(p, "false", 5))
+                                    { spec_ok = 0; break; }
+                                unique = 0;
+                            } else { spec_ok = 0; break; }
+                        } else {
+                            utdb__free(k);
+                            jp_skip_value(p);   /* void (best-effort) */
+                        }
+                        if (jp_peek(p) == ',') {
+                            p->pos++;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                {
+                    int spec_close = jp_expect(p, '}');
+                    jp_leave(p);   /* spec object */
+                    if (!spec_ok || !spec_close) {
+                        for (size_t i = 0; i < n_fields; i++)
+                            utdb__free(fields[i]);
+                        utdb__free(fields);
+                        utdb__free(col_name);
+                        jp_leave(p);   /* collection array */
+                        jp_leave(p);   /* indexes object */
+                        return 0;
+                    }
+                }
+                if (n_fields > 0) {
+                    utdb__meta_index_add(db, col_name, fields,
+                                         n_fields, unique);
+                    /* ownership moved to the registry */
+                } else {
+                    for (size_t i = 0; i < n_fields; i++)
+                        utdb__free(fields[i]);
+                    utdb__free(fields);
+                }
+                if (jp_peek(p) == ',') {
+                    p->pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+        {
+            int arr2 = jp_expect(p, ']');
+            jp_leave(p);   /* collection array */
+            if (!arr2) {
+                utdb__free(col_name);
+                jp_leave(p);   /* indexes object */
+                return 0;
+            }
+        }
+        utdb__free(col_name);
+        if (jp_peek(p) == ',') {
+            p->pos++;
+        } else {
+            break;
+        }
+    }
+    if (!jp_expect(p, '}')) return 0;
+    jp_leave(p);
+    return 1;
+}
+
 /* Parse the _meta object: validates "version" against UTINYDB_FORMAT_VERSION.
  * Returns 1 ok, 0 unsupported/invalid. */
-static int jp_parse_meta(JParser *p)
+static int jp_parse_meta(JParser *p, UTinyDB *db)
 {
     if (!jp_expect(p, '{')) return 0;
     if (!jp_enter(p)) return 0;
@@ -554,6 +694,9 @@ static int jp_parse_meta(JParser *p)
             if (ok && v.type == UTDB_INT) version = v.int_val;
             utdb__free(key);
             if (!ok || v.type != UTDB_INT) { jp_leave(p); return 0; }
+        } else if (strcmp(key, "indexes") == 0) {
+            utdb__free(key);
+            if (!jp_parse_meta_indexes(p, db)) { jp_leave(p); return 0; }
         } else {
             utdb__free(key);
             jp_skip_value(p);
@@ -623,7 +766,7 @@ int utinydb__json_parse(UTinyDB *db, const char *json)
 
         int ok;
         if (strcmp(col_name, "_meta") == 0) {
-            ok = jp_parse_meta(&p);
+            ok = jp_parse_meta(&p, db);
             if (!ok) {
                 db->last_error = UTINYDB_ERR_VERSION;
                 utdb__free(col_name);
@@ -665,6 +808,11 @@ int utinydb__json_parse(UTinyDB *db, const char *json)
             return 0;
         }
     }
+    /* Eager index restore from _meta.indexes (python
+     * Collection._restore_indexes) — a unique violation in the file
+     * fails the open with ERR_CONSTRAINT (python ConstraintError). */
+    utdb__indexes_restore(db);
+    if (db->last_error == UTINYDB_ERR_CONSTRAINT) return 0;
     db->last_error = UTINYDB_OK;
     return 1;
 }
@@ -840,9 +988,33 @@ char *utinydb__json_write(UTinyDB *db, int pretty)
     jb_indent(&b, 2, pretty);
     {
         char ver[32];
-        usnprintf(ver, sizeof(ver), "\"version\": %d", UTINYDB_FORMAT_VERSION);
+        usnprintf(ver, sizeof(ver), "\"version\": %d,", UTINYDB_FORMAT_VERSION);
         jb_append(&b, ver);
     }
+    jb_nl(&b, pretty);
+    /* _meta.indexes — live registry (python DEFAULT_META shape) */
+    jb_indent(&b, 2, pretty);
+    jb_append(&b, "\"indexes\": {");
+    {
+        int first = 1;
+        for (size_t c = 0; c < db->col_count; c++) {
+            if (ucol_indexes(db->collections[c], NULL, 0) == 0)
+                continue;
+            if (!first) jb_append_char(&b, ',');
+            first = 0;
+            jb_nl(&b, pretty);
+            jb_indent(&b, 3, pretty);
+            char nm[512];
+            int w = snprintf(nm, sizeof(nm), "\"%s\": ",
+                             db->collections[c]->name);
+            if (w > 0) jb_append(&b, nm);
+            char *spec = utdb__indexes_json(db->collections[c], pretty, 3);
+            jb_append(&b, spec);
+            utdb__free(spec);
+        }
+        if (!first) { jb_nl(&b, pretty); jb_indent(&b, 2, pretty); }
+    }
+    jb_append_char(&b, '}');
     jb_nl(&b, pretty);
     jb_indent(&b, 1, pretty);
     jb_append_char(&b, '}');
@@ -874,5 +1046,48 @@ char *utinydb__json_write(UTinyDB *db, int pretty)
     jb_append_char(&b, '}');
     jb_nl(&b, pretty);
 
+    return b.buf;
+}
+
+/* ============================================================
+ * Single-document helpers (JSONL)
+ * ============================================================ */
+
+UDoc *utinydb__json_parse_doc(const char *json)
+{
+    if (!json) return NULL;
+    JParser p;
+    p.src = json;
+    p.pos = 0;
+    p.len = (int)strlen(json);
+    p.depth = 0;
+
+    jp_skip_ws(&p);
+    if (p.pos >= p.len) return NULL;
+
+    UDoc *doc = udoc_new();
+    if (!jp_parse_object_fields(&p, doc)) {
+        udoc_free(doc);
+        return NULL;
+    }
+    jp_skip_ws(&p);
+    if (p.pos != p.len) {           /* trailing garbage */
+        udoc_free(doc);
+        return NULL;
+    }
+    /* sync the _id member when the field is a valid positive int */
+    long long idv;
+    if (udoc_try_get_int(doc, "_id", &idv) &&
+        idv >= 1 && idv <= 2147483647LL) {
+        doc->_id = (int)idv;
+    }
+    return doc;
+}
+
+char *utinydb__json_write_doc(const UDoc *doc)
+{
+    if (!doc) return NULL;
+    JBuf b = jb_new();
+    jb_write_doc(&b, doc, 0, 0);
     return b.buf;
 }

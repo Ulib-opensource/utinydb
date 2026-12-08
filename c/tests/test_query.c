@@ -520,3 +520,51 @@ static void test_uval_lifecycle(void)
     uval_free(&o);
     uval_free(&o2);   /* frees the cloned doc too */
 }
+
+/* Dot-path query on nested objects (python _resolve parity). */
+static void test_query_dot_path(void)
+{
+    UTinyDB *db = utinydb_memory();
+    UCollection *c = utinydb_collection(db, "t");
+
+    UDoc *d = udoc_new();
+    udoc_set_str(d, "name", "Ada");
+    UDoc *addr = udoc_new();
+    udoc_set_str(addr, "city", "Nice");
+    udoc_set_int(addr, "zip", 6000);
+    udoc_set_object(d, "address", addr);   /* takes ownership */
+    ucol_insert(c, d);
+    udoc_free(d);
+
+    /* count matching docs with a query */
+#define QCOUNT(cond_body)                                            \
+    do {                                                             \
+        UDoc *qq = udoc_new();                                       \
+        cond_body;                                                   \
+        UVec *rr = ucol_find(c, qq);                                 \
+        int nn = uvec_size(rr);                                      \
+        uvec_free(rr);                                               \
+        udoc_free(qq);                                               \
+        ASSERT_EQ(n_expect, nn, n_msg);                              \
+    } while (0)
+
+    int n_expect = 1;
+    const char *n_msg = "dot-path matches";
+    QCOUNT(udoc_set_str(qq, "address.city", "Nice"));
+
+    n_expect = 0;
+    n_msg = "dot-path mismatch";
+    QCOUNT(udoc_set_str(qq, "address.city", "Paris"));
+
+    n_expect = 1;
+    n_msg = "nested int match";
+    QCOUNT(udoc_set_int(qq, "address.zip", 6000));
+
+    /* list indices are NOT reachable from queries (python parity) */
+    n_expect = 0;
+    n_msg = "list index skipped";
+    QCOUNT(udoc_set_str(qq, "tags.0", "x"));
+#undef QCOUNT
+
+    utinydb_close(db);
+}

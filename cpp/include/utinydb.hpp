@@ -67,11 +67,13 @@
 #define UTINYDB_HPP
 
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 #include <variant>
 #include <memory>
 #include <optional>
+#include <functional>
 #include <cstdint>
 
 namespace utinydb {
@@ -87,11 +89,40 @@ constexpr long long DEFAULT_MAX_FILE_BYTES = 268435456LL;  /* 256 MiB */
  * Value types
  * ============================================================ */
 
-enum class ValType { Null = 0, Bool, Int, Double, String };
+enum class ValType { Null = 0, Bool, Int, Double, String, Object,
+                     Array };
 
-using Value = std::variant<std::nullptr_t, bool, int64_t, double, std::string>;
+/* Forward declarations needed by Value's recursive alternatives. */
+class Doc;
+struct ValueArray;
+
+/* Nested values are held through shared pointers so Value can be
+ * recursive without an incomplete-type trap: a Doc payload for
+ * objects, a ValueArray payload for arrays. */
+using Value = std::variant<std::nullptr_t, bool, int64_t, double,
+                           std::string, std::shared_ptr<Doc>,
+                           std::shared_ptr<ValueArray>>;
+
+/* Deep value equality (python == semantics: numbers compare across
+ * int/float, nested structures compare by content, not identity). */
+bool value_eq(const Value &a, const Value &b);
+
+/* Array payload — defined once Value exists. */
+struct ValueArray {
+    std::vector<Value> items;
+};
 
 /* Forward declarations */
+
+/* Import modes (python: "merge" | "upsert" | "replace"). */
+enum class ImportMode {
+    Merge   = 0,   /* skip rows whose _id exists        */
+    Upsert  = 1,   /* update existing docs by _id       */
+    Replace = 2    /* clear the target first            */
+};
+
+
+
 class Collection;
 class Database;
 
@@ -114,6 +145,16 @@ public:
     void set_dbl(const std::string& key, double val);
     void set_bool(const std::string& key, bool val);
     void set_null(const std::string& key);
+
+    /* Nested values — objects & arrays (stored as deep copies). */
+    void set_object(const std::string &key, Doc value);
+    void set_array(const std::string &key, std::vector<Value> values);
+    /* Shared handles to nested payloads; nullptr when the field is
+     * missing or of another type. The handle aliases the document —
+     * clone the returned Doc if you need isolation. */
+    std::shared_ptr<Doc> get_object(const std::string &key) const;
+    std::shared_ptr<ValueArray> get_array(
+            const std::string &key) const;
 
     /* Getters (return default if missing: nullptr/0/0.0/false) */
     const char *get_str(const std::string& key) const;
@@ -205,6 +246,147 @@ struct CsvOptions {
     bool bom           = false;    /* write a UTF-8 BOM (export only)  */
 };
 
+/* Raised when an update would modify the immutable "_id" field. */
+class ConstraintError : public std::runtime_error {
+public:
+    explicit ConstraintError(const std::string &what)
+        : std::runtime_error(what) {}
+};
+
+/* Duplicate value on a unique index (python UniqueError < ConstraintError). */
+class UniqueError : public ConstraintError {
+public:
+    explicit UniqueError(const std::string &what)
+        : ConstraintError(what) {}
+};
+
+/* ------------------------------------------------------------
+ * Atomic update operations — python operations.py parity.
+ * Fields are top-level names for now (dot-path ops land with the
+ * paths feature, like the C build).
+ * ------------------------------------------------------------ */
+struct Op {
+    enum class Type {
+        Increment, Decrement, Set, Unset, Push, Pull, AddToSet,
+        Min, Max, Toggle, CurrentTimestamp, RemoveField, RenameField
+    };
+
+    Type        type;
+    std::string field;              /* target field (never "_id")   */
+    std::string field2;             /* RenameField only: new name   */
+    Value       value;              /* Set/Push/... value           */
+    double      amount = 0;         /* Increment/Decrement          */
+
+    static Op increment(const std::string &field, double amount);
+    static Op decrement(const std::string &field, double amount);
+    static Op set(const std::string &field, Value value);
+    static Op unset(const std::string &field);
+    static Op push(const std::string &field, Value value);
+    static Op pull(const std::string &field, Value value);
+    static Op addToSet(const std::string &field, Value value);
+    static Op min(const std::string &field, Value value);
+    static Op max(const std::string &field, Value value);
+    static Op toggle(const std::string &field);
+    static Op currentTimestamp(const std::string &field);
+    static Op removeField(const std::string &field);
+    static Op renameField(const std::string &oldName,
+                          const std::string &newName);
+};
+
+/* Hooks (python HookManager / collection.before|after parity).
+ * before(op, fn): fn may mutate the payload in place; for insert and
+ * update a returned Doc substitutes it (nullopt = keep as mutated).
+ * For 'delete' the return value is discarded (python ignores it) —
+ * in-place mutations still apply. after(op, fn): observe only.
+ * Throwing from any hook aborts the operation; work already
+ * committed earlier in the same call stays committed (python
+ * exceptions propagate the same way). */
+using DocHook  = std::function<std::optional<Doc>(Doc&)>;
+using VoidHook = std::function<void(Doc&)>;
+/* before-update hook on the ops path: read-only op list. */
+using OpsHook  = std::function<void(const std::vector<Op>&)>;
+
+/* ============================================================
+ * Query cache (python QueryCache parity)
+ * ============================================================ */
+
+/* Small LRU cache keyed by (collection, condition, options).
+ * Enabled with Database::enable_query_cache(); only document
+ * conditions are cached (find_all / null condition mirrors
+ * python's non-dict condition: never cached). Entries borrow the
+ * live Doc* handles find() already returns and are dropped on any
+ * mutation of the affected collection — a hit is always exactly
+ * what a fresh find would return. Results are deep-copied in
+ * python because python find() returns copies; here find() returns
+ * live handles by contract, so mutating a hit mutates the stored
+ * document (the usual live-handle caveat). */
+class QueryCache {
+public:
+    explicit QueryCache(int max_size = 128);
+
+    bool   enabled = true;
+    long   hits()    const { return hits_; }
+    long   misses()  const { return misses_; }
+    size_t size()    const { return entries_.size(); }
+
+    void invalidate(const std::string& collection);  /* "" = all */
+    void clear();
+
+    /* internal (used by Collection::find) */
+    bool get(const std::string& coll, const std::string& key,
+             std::vector<Doc*>& out);
+    void put(const std::string& coll, const std::string& key,
+             const std::vector<Doc*>& refs);
+
+private:
+    struct Entry {
+        std::string key;              /* coll + '\x1f' + cond+opts */
+        std::vector<Doc*> refs;       /* borrowed                 */
+    };
+    int max_size_;
+    long hits_ = 0;
+    long misses_ = 0;
+    std::vector<Entry> entries_;      /* LRU: [0] = oldest        */
+};
+
+/* ---- schema + light foreign keys (python schema.py parity) ----
+ * Session-level: schemas are NOT persisted in the file format.
+ * Spec: users.schema({{"age", ValType::Int},
+ *                     {"name", FieldSpec(ValType::String).require()},
+ *                     {"plan", FieldSpec(ValType::String)
+ *                                  .with_default("free")},
+ *                     {"role", FieldSpec().one_of({"admin","user"})}});
+ * Rules: required, default (insert only — checked against the type
+ * at declaration, python QueryError -> std::invalid_argument),
+ * type (bool is NOT accepted for int fields; int IS accepted for
+ * double fields), in (allowed list), check (callable). FKs are
+ * validated on insert/update only — no cascade ("light FK").
+ * ConstraintError on violation. */
+struct FieldSpec {
+    std::vector<ValType> types;            /* empty = any type    */
+    bool                  required = false;
+    bool                  has_default = false;
+    Value                 default_value = nullptr;
+    std::vector<Value>    allowed;         /* empty = no in-list  */
+    std::function<bool(const Value&)> check;
+
+    FieldSpec() = default;
+    FieldSpec(ValType t) : types{t} {}
+    FieldSpec(std::initializer_list<ValType> ts) : types(ts) {}
+
+    FieldSpec &require(bool v = true) { required = v; return *this; }
+    FieldSpec &with_default(Value v) {
+        default_value = std::move(v); has_default = true;
+        return *this;
+    }
+    FieldSpec &one_of(std::vector<Value> vs) {
+        allowed = std::move(vs); return *this;
+    }
+    FieldSpec &check_fn(std::function<bool(const Value&)> fn) {
+        check = std::move(fn); return *this;
+    }
+};
+
 class Collection {
 public:
     /* Insert — doc is cloned internally; a user "_id" is ignored.
@@ -269,11 +451,75 @@ public:
     int import_csv(const std::string& path,
                    const CsvOptions& opts = CsvOptions{});
 
+    /* JSONL — one document per line. to_jsonl: 0 = success,
+     * false on I/O or bad args. from_jsonl: rows processed or -1
+     * (invalid mode / I/O / invalid line — nothing applied). */
+    bool to_jsonl(const std::string& path) const;
+    int from_jsonl(const std::string& path,
+                   ImportMode mode = ImportMode::Merge,
+                   bool preserve_id = true);
+
+    /* Hooks — `op` is python's operation name ('insert', 'update',
+     * 'delete', ...). Hooks fire in registration order. */
+    void before(const std::string& op, DocHook fn);
+    void after(const std::string& op, VoidHook fn);
+    /* Ops-payload variant of before('update') (python passes the
+     * op list through the same before_update event). */
+    void before_update_ops(OpsHook fn);
+
+    /* ---- Aggregates & convenience (feature parity) ---- */
+
+    /* Update the first document matching `query`, or insert `data`
+     * when nothing matches. Returns the stored document (internal
+     * pointer) or nullptr on bad args. */
+    Doc *upsert(const Doc &query, const Doc &data);
+
+    /* Distinct values of `field` over matching docs (first-appearance
+     * order, missing fields skipped). Copies — safe to keep. */
+    std::vector<Value> distinct(const std::string &field,
+                                const Doc *query = nullptr) const;
+
+    /* Options for group_by() — numeric aggregates only; empty field =
+     * off. Rows hold the group key under `field` plus "count" and
+     * avg_/sum_/min_/max_<field> (int when every value was an int,
+     * null for an empty aggregate). */
+    struct GroupOpts {
+        bool with_count = false;
+        std::optional<std::string> avg_field;
+        std::optional<std::string> sum_field;
+        std::optional<std::string> min_field;
+        std::optional<std::string> max_field;
+    };
+
+    /* Group matching docs by `field` (first-appearance key order).
+     * Each row is a NEW document owned by the caller. */
+    std::vector<std::unique_ptr<Doc>> group_by(
+            const std::string &field, const Doc *query,
+            const GroupOpts &opts) const;
+    std::vector<std::unique_ptr<Doc>> group_by(
+            const std::string &field,
+            const Doc *query = nullptr) const;
+
+    /* Aliases (python-compatible names). */
+    std::vector<Doc *> search(const Doc &query);   /* = find()        */
+    int truncate();                                /* = clear()       */
+    std::vector<Doc> to_list() const;              /* deep copies     */
+    std::vector<int64_t> from_list(const std::vector<Doc> &docs);
+
     /* Update — merges data fields into matching docs; "_id" in `data`
      * is never applied. Returns the number of updated docs. */
     int update(const Doc& query, const Doc& data);
     /* 1 = updated, 0 = no such id (item: statuts bool) */
     bool update_by_id(int id, const Doc& data);
+
+    /* Apply a list of atomic ops to every doc matching query (or to
+     * one doc by id). The change is built on a clone first and only
+     * then committed in place — a rejected payload never leaves a
+     * half-modified document. Throws ConstraintError when any op
+     * targets "_id" (checked BEFORE anything is applied). Returns
+     * the number of updated docs / whether the id existed. */
+    int  update_ops(const Doc &query, const std::vector<Op> &ops);
+    bool update_by_id_ops(int id, const std::vector<Op> &ops);
 
     /* Delete — returns the number of deleted docs. */
     int  remove(const Doc& query);
@@ -285,6 +531,38 @@ public:
     int64_t max_int(const std::string& field) const;
     double  avg(const std::string& field) const;
     int64_t sum_int(const std::string& field) const;
+
+    /* Indexes (python index.py parity) — PERSISTED in
+     * _meta.indexes (unlike schemas). Dot paths walk into nested
+     * objects (python _resolve). Unique violations throw UniqueError
+     * (python UniqueError < ConstraintError). */
+
+    void create_index(const std::vector<std::string> &fields);
+    void create_index(const std::string &field) {
+        create_index(std::vector<std::string>{field});
+    }
+    void create_unique_index(const std::vector<std::string> &fields);
+    void create_unique_index(const std::string &field) {
+        create_unique_index(std::vector<std::string>{field});
+    }
+    void drop_index(const std::vector<std::string> &fields);
+    void drop_index(const std::string &field) {
+        drop_index(std::vector<std::string>{field});
+    }
+    struct IndexInfo {
+        std::vector<std::string> fields;
+        bool unique;
+    };
+    std::vector<IndexInfo> indexes() const;
+
+    /* Schema + light foreign keys (python schema.py parity).
+     * Re-declaring a field replaces its rule (python dict semantics). */
+    Collection &schema(
+        const std::vector<std::pair<std::string, FieldSpec>> &spec);
+    Collection &foreign_key(const std::string &field,
+                            const std::string &ref_collection,
+                            const std::string &ref_field = "_id");
+    std::vector<std::string> schema_fields() const;
 
     const std::string &name() const { return name_; }
 
@@ -302,6 +580,62 @@ public:
     const Doc &doc_at(int i) const { return *docs_[static_cast<size_t>(i)]; }
 
 private:
+    /* Indexes (registry persisted on the Database via _meta) */
+    struct IndexEntry {
+        std::string key;
+        std::vector<Doc *> docs;      /* borrowed live pointers */
+    };
+    struct Index {
+        std::vector<std::string> fields;
+        bool unique = false;
+        std::vector<IndexEntry> entries;
+        void add(Doc &doc);           /* throws UniqueError       */
+        void remove(Doc &doc);
+        void clear();
+        void rebuild(const std::vector<std::unique_ptr<Doc>> &docs);
+        std::string key_of(const Doc &doc) const;
+        std::string key_from(const Doc &cond) const;  /* condition */
+        IndexEntry *find_entry(const std::string &key);
+    };
+    std::vector<std::unique_ptr<Index>> indexes_;
+    void indexes_before_insert_(Doc &doc);   /* throws UniqueError */
+    void indexes_after_insert_(Doc &doc);
+    void indexes_remove_(Doc &doc);
+    void indexes_clear_();
+    void indexes_rebuild_();                 /* throws UniqueError */
+    /* Index-accelerated find (python _find_raw): true + filled out
+     * when an index answers the condition. */
+    bool index_lookup_(const Doc &cond, std::vector<Doc *> &out) const;
+    std::vector<Doc *> find_indexed_(const Doc &query);
+
+    /* Schema + foreign keys (session-level) */
+    struct FieldRule { std::string field; FieldSpec spec; };
+    struct FkDef {
+        std::string field, ref_collection, ref_field;
+    };
+    std::vector<FieldRule> schema_rules_;
+    std::vector<FkDef>     fks_;
+    /* Validate against schema + FKs. inserting=1 applies defaults
+     * (python validate_insert); inserting=0 = update rules.
+     * Throws ConstraintError. */
+    void validate_schema_(Doc &doc, bool inserting) const;
+
+    /* Shared by from_jsonl and Database::import_from: takes over
+     * `rows` (python _import_rows). Returns rows processed. */
+    int import_rows_(std::vector<std::unique_ptr<Doc>> rows,
+                     ImportMode mode, bool preserve_id);
+
+    /* Hook storage + dispatch (python HookManager) */
+    std::vector<std::pair<std::string, DocHook>>  before_hooks_;
+    std::vector<std::pair<std::string, VoidHook>> after_hooks_;
+    std::vector<OpsHook>                          ops_hooks_;
+    /* Run every hook for `event`; may mutate `d` in place and return
+     * a substitute (caller decides whether to apply it). Throws. */
+    std::optional<Doc> run_before(const std::string& event, Doc& d);
+    void run_after(const std::string& event, Doc& d);   /* throws */
+    void run_before_ops(const std::vector<Op>& ops);    /* throws */
+
+
     Collection(const std::string& name, Database* db);
 
     std::string                       name_;
@@ -348,6 +682,24 @@ public:
     static std::unique_ptr<Database> open(const std::string& path,
                                           const OpenOptions& opts);
     static std::unique_ptr<Database> memory();
+
+    /* Import another UTinyDB JSON file (python import_from).
+     * Incoming _meta is ignored (indexes/version stay local).
+     * replace clears every table first; row mode is upsert when mode
+     * is Upsert, otherwise merge. true on success. */
+    bool import_from(const std::string& path,
+                     ImportMode mode = ImportMode::Merge);
+
+    /* ---- Query cache (python parity) ---- */
+    /* nullptr until enable_query_cache() is called. */
+    QueryCache *query_cache() { return query_cache_.get(); }
+    /* Create (max_size >= 1, throws std::invalid_argument) or
+     * re-enable the cache; returns it. */
+    QueryCache &enable_query_cache(int max_size = 128);
+    /* Disable lookups/puts but keep entries and counters. */
+    void disable_query_cache();
+    /* Drop cached entries for one collection ("" = everything). */
+    void invalidate_cache(const std::string& collection);
 
     /* Non-copyable, non-movable (pointer stability for back-refs) */
     Database(const Database&) = delete;
@@ -397,12 +749,25 @@ public:
     }
 
 private:
+    /* Load-time _meta.indexes registry (consumed by
+     * restore_indexes_() at the end of the parse, then cleared). */
+    struct MetaIndexSpec {
+        std::string collection;
+        std::vector<std::string> fields;
+        bool unique;
+    };
+    std::vector<MetaIndexSpec> pending_indexes_;
+    void restore_indexes_();          /* throws UniqueError */
+    friend bool detail_json_parse(Database &db, const std::string &json);
+
+
     Database() = default;
 
     enum class LoadResult { Ok, InvalidContent, Unusable };
 
     std::string                              path_;
     std::vector<std::unique_ptr<Collection>> collections_;
+    std::unique_ptr<QueryCache> query_cache_;
     bool                                     auto_save_ = true;
     bool                                     pretty_ = true;
     bool                                     backup_ = false;
@@ -420,6 +785,12 @@ private:
 /* Internal JSON functions (separate compilation unit) */
 bool        detail_json_parse(Database& db, const std::string& json);
 std::string detail_json_write(const Database& db, bool pretty);
+/* Compact JSON rendering of one value (used by CSV cells). */
+std::string detail_json_value(const Value &v);
+/* Parse ONE JSON object (a JSONL line); nullptr on error. */
+std::unique_ptr<Doc> detail_json_parse_doc(const std::string& s);
+/* Compact JSON rendering of one document (JSONL line). */
+std::string detail_json_write_doc(const Doc& d);
 
 } /* namespace utinydb */
 

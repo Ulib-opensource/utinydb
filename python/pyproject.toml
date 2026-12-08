@@ -5,7 +5,7 @@ build-backend = "setuptools.backends._legacy:_Backend"
 [project]
 name = "utinydb"
 version = "1.0.0"
-description = "Universal TinyDB - Enhanced TinyDB with SQL support"
+description = "Universal TinyDB - Enhanced TinyDB"
 requires-python = ">=3.10"
 license = "MIT"
 

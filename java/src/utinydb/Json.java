@@ -14,12 +14,12 @@ import java.util.Map;
  * }
  * </pre>
  *
- * <p>Document values are flat scalars only — nested objects/arrays are
- * skipped by the parser (same policy as C/C++). Documents missing an
+ * <p>Values are scalars plus nested objects/arrays (Map = object,
+ * List = array). Documents missing an
  * {@code _id} are repaired with the next auto-increment value;
  * duplicate or out-of-range {@code _id}s reject the file.</p>
  */
-final class Json {
+public final class Json {
     private Json() {
     }
 
@@ -27,7 +27,7 @@ final class Json {
     /* Writer                                                        */
     /* ============================================================ */
 
-    static String write(Database db, boolean pretty) {
+    public static String write(Database db, boolean pretty) {
         StringBuilder buf = new StringBuilder(1024);
 
         buf.append('{');
@@ -38,7 +38,42 @@ final class Json {
         buf.append("\"_meta\": {");
         nl(buf, pretty);
         indent(buf, 2, pretty);
-        buf.append("\"version\": ").append(Database.FORMAT_VERSION);
+        buf.append("\"version\": ").append(Database.FORMAT_VERSION).append(',');
+        nl(buf, pretty);
+        indent(buf, 2, pretty);
+        buf.append("\"indexes\": {");
+        {
+            boolean first = true;
+            for (int c = 0; c < db.collectionCount(); c++) {
+                Collection col = db.collectionAt(c);
+                java.util.List<Collection.IndexInfo> infos = col.indexes();
+                if (infos.isEmpty()) continue;
+                if (!first) buf.append(',');
+                first = false;
+                nl(buf, pretty);
+                indent(buf, 3, pretty);
+                writeString(buf, col.name());
+                buf.append(": [");
+                for (int i = 0; i < infos.size(); i++) {
+                    if (i > 0) buf.append(", ");
+                    buf.append("{\"fields\": [");
+                    java.util.List<String> fs = infos.get(i).fields();
+                    for (int j = 0; j < fs.size(); j++) {
+                        if (j > 0) buf.append(", ");
+                        writeString(buf, fs.get(j));
+                    }
+                    buf.append("], \"unique\": ");
+                    buf.append(infos.get(i).unique() ? "true" : "false");
+                    buf.append('}');
+                }
+                buf.append(']');
+            }
+            if (!first) {
+                nl(buf, pretty);
+                indent(buf, 2, pretty);
+            }
+        }
+        buf.append('}');
         nl(buf, pretty);
         indent(buf, 1, pretty);
         buf.append('}');
@@ -104,7 +139,48 @@ final class Json {
         buf.append('"');
     }
 
-    private static void writeValue(StringBuilder buf, Object v) {
+    private static void writeValue(StringBuilder buf, Object v,
+                                   int level, boolean pretty) {
+        if (v instanceof java.util.Map<?, ?> map) {
+            buf.append('{');
+            boolean first = true;
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                if (!first) buf.append(',');
+                if (pretty) {
+                    nl(buf, true);
+                    indent(buf, level + 1, true);
+                }
+                writeString(buf, String.valueOf(e.getKey()));
+                buf.append(pretty ? ": " : ":");
+                writeValue(buf, e.getValue(), level + 1, pretty);
+                first = false;
+            }
+            if (pretty) {
+                nl(buf, true);
+                indent(buf, level, true);
+            }
+            buf.append('}');
+            return;
+        }
+        if (v instanceof java.util.List<?> list) {
+            buf.append('[');
+            boolean first = true;
+            for (Object o : list) {
+                if (!first) buf.append(',');
+                if (pretty) {
+                    nl(buf, true);
+                    indent(buf, level + 1, true);
+                }
+                writeValue(buf, o, level + 1, pretty);
+                first = false;
+            }
+            if (pretty) {
+                nl(buf, true);
+                indent(buf, level, true);
+            }
+            buf.append(']');
+            return;
+        }
         if (v == null) {
             buf.append("null");
         } else if (v instanceof Boolean) {
@@ -138,7 +214,7 @@ final class Json {
             indent(buf, indentLevel + 1, pretty);
             writeString(buf, e.getKey());
             buf.append(pretty ? ": " : ":");
-            writeValue(buf, e.getValue());
+            writeValue(buf, e.getValue(), indentLevel + 1, pretty);
             first = false;
         }
 
@@ -151,8 +227,9 @@ final class Json {
     /* Parser                                                        */
     /* ============================================================ */
 
-    static boolean parse(Database db, String json) {
+    public static boolean parse(Database db, String json) {
         Jp p = new Jp(json);
+        java.util.ArrayList<IdxSpec> idxSpecs = new java.util.ArrayList<>();
 
         // empty / whitespace-only input = empty database
         p.skipWs();
@@ -174,7 +251,7 @@ final class Json {
             if (!p.expect(':')) return false;
 
             if (colName.equals("_meta")) {
-                if (!parseMeta(p)) return false;
+                if (!parseMeta(p, idxSpecs)) return false;
             } else {
                 // validate BEFORE db.collection() (which throws) so a bad
                 // name fails the parse as a normal parse error
@@ -193,11 +270,29 @@ final class Json {
         if (!p.expect('}')) return false;
         // refuse trailing garbage
         p.skipWs();
-        return p.eof();
+        if (!p.eof()) return false;
+
+        // eager index restore (python Collection._restore_indexes) —
+        // a unique violation throws UniqueException; loadFromFile
+        // maps that to an empty database (documented policy)
+        for (IdxSpec s : idxSpecs) {
+            Collection col = db.collection(s.col());
+            if (s.unique()) {
+                col.createUniqueIndex(s.fields().toArray(new String[0]));
+            } else {
+                col.createIndex(s.fields().toArray(new String[0]));
+            }
+        }
+        return true;
     }
 
-    /** The _meta object: validates "version" against FORMAT_VERSION. */
-    private static boolean parseMeta(Jp p) {
+    /** One raw _meta.indexes entry, applied after the full parse. */
+    private record IdxSpec(String col, java.util.List<String> fields,
+                           boolean unique) {}
+
+    /** The _meta object: validates "version" against FORMAT_VERSION
+     *  and collects _meta.indexes declarations into {@code out}. */
+    private static boolean parseMeta(Jp p, java.util.List<IdxSpec> out) {
         if (!p.expect('{')) return false;
         if (p.peek() == '}') {
             p.pos++;
@@ -228,6 +323,8 @@ final class Json {
                 } else {
                     return false;
                 }
+            } else if (key.equals("indexes")) {
+                if (!parseMetaIndexes(p, out)) return false;
             } else {
                 skipValue(p);
             }
@@ -239,6 +336,77 @@ final class Json {
         }
         if (!p.expect('}')) return false;
         return version >= 1 && version <= Database.FORMAT_VERSION;
+    }
+
+    /** _meta.indexes: {"users": [{"fields": [...], "unique": bool}]} */
+    private static boolean parseMetaIndexes(Jp p, java.util.List<IdxSpec> out) {
+        if (!p.expect('{')) return false;
+        if (p.peek() == '}') {
+            p.pos++;
+            return true;
+        }
+        for (;;) {
+            String col = p.parseString();
+            if (col == null) return false;
+            if (!p.expect(':') || !p.expect('[')) return false;
+            if (p.peek() != ']') {
+                for (;;) {
+                    if (!p.expect('{')) return false;
+                    java.util.ArrayList<String> fs = new java.util.ArrayList<>();
+                    boolean uniq = false;
+                    if (p.peek() != '}') {
+                        for (;;) {
+                            String k = p.parseString();
+                            if (k == null) return false;
+                            if (!p.expect(':')) return false;
+                            if (k.equals("fields")) {
+                                if (!p.expect('[')) return false;
+                                if (p.peek() != ']') {
+                                    for (;;) {
+                                        String f = p.parseString();
+                                        if (f == null) return false;
+                                        fs.add(f);
+                                        if (p.peek() == ',') p.pos++;
+                                        else break;
+                                    }
+                                }
+                                if (!p.expect(']')) return false;
+                            } else if (k.equals("unique")) {
+                                char c = p.peek();
+                                if (c == 't') {
+                                    if (!p.expect('t') || !p.expect('r')
+                                            || !p.expect('u') || !p.expect('e')) {
+                                        return false;
+                                    }
+                                    uniq = true;
+                                } else if (c == 'f') {
+                                    if (!p.expect('f') || !p.expect('a')
+                                            || !p.expect('l') || !p.expect('s')
+                                            || !p.expect('e')) {
+                                        return false;
+                                    }
+                                    uniq = false;
+                                } else {
+                                    return false;
+                                }
+                            } else {
+                                skipValue(p);
+                            }
+                            if (p.peek() == ',') p.pos++;
+                            else break;
+                        }
+                    }
+                    if (!p.expect('}')) return false;
+                    if (!fs.isEmpty()) out.add(new IdxSpec(col, fs, uniq));
+                    if (p.peek() == ',') p.pos++;
+                    else break;
+                }
+            }
+            if (!p.expect(']')) return false;
+            if (p.peek() == ',') p.pos++;
+            else break;
+        }
+        return p.expect('}');
     }
 
     /**
@@ -331,22 +499,87 @@ final class Json {
         } else if (c == 'n') {
             p.pos += 4;   // null
             doc.setNull(key);
+        } else if (c == '{' || c == '[') {
+            doc.setValue(key, parseAny(p));
         } else {
-            // skip unknown (nested objects/arrays — not supported in flat docs)
-            int depth = 0;
+            // unknown token: skip to the value boundary
             while (!p.eof()) {
                 char ch = p.src.charAt(p.pos);
-                if (ch == '{' || ch == '[') {
-                    depth++;
-                } else if (ch == '}' || ch == ']') {
-                    if (depth == 0) break;
-                    depth--;
-                } else if ((ch == ',' || ch == '}') && depth == 0) {
-                    break;
-                }
+                if (ch == ',' || ch == '}' || ch == ']') break;
                 p.pos++;
             }
         }
+    }
+
+    /** Parse any JSON value (scalars, objects -> Map, arrays -> List). */
+    private static Object parseAny(Jp p) {
+        p.skipWs();
+        char c = p.peek();
+        if (c == '"') {
+            return p.parseString();
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return p.parseNumberValue();
+        }
+        if (c == 't') {
+            p.pos += 4;
+            return Boolean.TRUE;
+        }
+        if (c == 'f') {
+            p.pos += 5;
+            return Boolean.FALSE;
+        }
+        if (c == 'n') {
+            p.pos += 4;
+            return null;
+        }
+        if (c == '{') {
+            p.pos++;
+            java.util.Map<String, Object> map = new java.util.LinkedHashMap<>();
+            p.skipWs();
+            if (p.peek() == '}') {
+                p.pos++;
+                return map;
+            }
+            for (;;) {
+                p.skipWs();
+                String key = p.parseString();
+                if (key == null) return map;
+                p.skipWs();
+                if (p.peek() == ':') p.pos++;
+                Object val = parseAny(p);
+                map.put(key, val);
+                p.skipWs();
+                if (p.peek() == ',') {
+                    p.pos++;
+                    continue;
+                }
+                if (p.peek() == '}') p.pos++;
+                break;
+            }
+            return map;
+        }
+        if (c == '[') {
+            p.pos++;
+            java.util.List<Object> list = new java.util.ArrayList<>();
+            p.skipWs();
+            if (p.peek() == ']') {
+                p.pos++;
+                return list;
+            }
+            for (;;) {
+                list.add(parseAny(p));
+                p.skipWs();
+                if (p.peek() == ',') {
+                    p.pos++;
+                    continue;
+                }
+                if (p.peek() == ']') p.pos++;
+                break;
+            }
+            return list;
+        }
+        return null;
     }
 
     /** Skip any JSON value (used for unknown _meta members). */
@@ -473,6 +706,16 @@ final class Json {
 
         /** Parse a JSON number and set it on the doc (int when integral). */
         void parseNumberInto(Doc doc, String key) {
+            Object v = parseNumberValue();
+            if (v instanceof Long l) {
+                doc.setInt(key, l);
+            } else {
+                doc.setDbl(key, (Double) v);
+            }
+        }
+
+        /** Scan a JSON number -> Long (int) or Double (float). */
+        Object parseNumberValue() {
             skipWs();
             int start = pos;
             boolean isFloat = false;
@@ -494,18 +737,44 @@ final class Json {
             String tmp = src.substring(start, pos);
             if (isFloat) {
                 try {
-                    doc.setDbl(key, Double.parseDouble(tmp));
+                    return Double.parseDouble(tmp);
                 } catch (NumberFormatException nfe) {
-                    doc.setDbl(key, 0.0);
-                }
-            } else {
-                try {
-                    doc.setInt(key, Long.parseLong(tmp));
-                } catch (NumberFormatException nfe) {
-                    // integer overflow: clamp like strtoll() does (LLONG_MAX/MIN)
-                    doc.setInt(key, tmp.startsWith("-") ? Long.MIN_VALUE : Long.MAX_VALUE);
+                    return 0.0;
                 }
             }
+            try {
+                return Long.parseLong(tmp);
+            } catch (NumberFormatException nfe) {
+                // integer overflow: clamp like strtoll() (LLONG_MAX/MIN)
+                return tmp.startsWith("-") ? Long.MIN_VALUE : Long.MAX_VALUE;
+            }
         }
+    }
+
+    /* ============================================================ */
+    /* JSONL single-document helpers                                */
+    /* ============================================================ */
+
+    /** Compact JSON rendering of one document (a JSONL line). */
+    public static String writeDocLine(Doc doc) {
+        StringBuilder buf = new StringBuilder(256);
+        writeDoc(buf, doc, 0, false);
+        return buf.toString();
+    }
+
+    /**
+     * Parse ONE JSON object (a JSONL line). Returns null on any
+     * error (invalid JSON, trailing garbage, non-object) — the
+     * caller decides how to fail the whole import.
+     */
+    public static Doc parseDoc(String s) {
+        Jp p = new Jp(s);
+        p.skipWs();
+        if (p.eof()) return null;
+        Doc doc = parseObject(p);
+        if (doc == null) return null;
+        p.skipWs();
+        if (!p.eof()) return null;          // trailing garbage
+        return doc;
     }
 }

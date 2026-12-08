@@ -125,6 +125,11 @@ final class Csv {
             out.append(v.toString());           /* Long / integral types */
         } else if (v instanceof String) {
             putString(out, (String) v, d, escape);
+        } else if (v instanceof Map || v instanceof Iterable) {
+            /* nested value: JSON cell, quoted like any string */
+            StringBuilder t = new StringBuilder();
+            jsonVal(t, v);
+            putString(out, t.toString(), d, escape);
         } else {
             putString(out, String.valueOf(v), d, escape);
         }

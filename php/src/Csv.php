@@ -137,6 +137,9 @@ final class Csv
             $out .= $v ? 'true' : 'false';
         } elseif (is_int($v)) {
             $out .= (string)$v;
+        } elseif (is_array($v)) {
+            /* nested value: JSON cell, quoted like any string */
+            self::putString($out, json_encode($v) ?: '', $d, $escape);
         } elseif (is_float($v)) {
             if (is_finite($v)) {
                 /* json_encode uses serialize_precision=-1: shortest

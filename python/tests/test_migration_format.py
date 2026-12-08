@@ -181,12 +181,6 @@ class TestIdPolicy:
         with pytest.raises(QueryError, match='_id is immutable'):
             u.update({'name': 'A'}, ops.rename_field('name', '_id'))
 
-    def test_sql_update_cannot_change_id(self):
-        db = UTinyDB()
-        db['users'].insert({'name': 'A'})
-        from utinydb import SQLError
-        with pytest.raises(SQLError, match='_id'):
-            db.sql("UPDATE users SET _id = 99 WHERE name = 'A'")
 
     def test_insert_user_id_ignored(self):
         db = UTinyDB()

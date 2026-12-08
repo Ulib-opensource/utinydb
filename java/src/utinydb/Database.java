@@ -51,6 +51,7 @@ public final class Database implements AutoCloseable {
 
     private String path = "";
     private final List<Collection> collections = new ArrayList<>();
+    private QueryCache queryCache;
     private boolean autoSave = true;
     private boolean pretty = true;
     private boolean backup = false;
@@ -156,6 +157,7 @@ public final class Database implements AutoCloseable {
         for (int i = 0; i < collections.size(); i++) {
             if (collections.get(i).name().equals(name)) {
                 collections.remove(i);
+        invalidateCache(name);
                 dirty = true;
                 if (autoSave && batchDepth == 0 && !readOnly) save();
                 return;
@@ -206,6 +208,7 @@ public final class Database implements AutoCloseable {
             return true;
         }
         collections.clear();
+        invalidateCache(null);   // everything (python reload)
         LoadResult r = loadFromFile();
         if (r == LoadResult.OK) {
             dirty = false;
@@ -225,6 +228,92 @@ public final class Database implements AutoCloseable {
      * Rewrite the file in canonical compact form (and, on success,
      * drop the dirty flag). No-op {@code true} for in-memory databases.
      */
+    /**
+     * Import another UTinyDB JSON file (python {@code import_from}).
+     * The incoming file's {@code _meta} is ignored (indexes/version
+     * stay local). {@code REPLACE} clears every table first; the row
+     * mode is {@link ImportMode#UPSERT} when {@code mode} is UPSERT,
+     * otherwise merge. Rows keep their valid {@code _id} values.
+     *
+     * @return true on success, false on bad args / I/O / parse error
+     */
+    /* ============================================================ */
+    /* Query cache (python QueryCache parity)                       */
+    /* ============================================================ */
+
+    /** {@code null} until {@link #enableQueryCache()} is called. */
+    public QueryCache queryCache() {
+        return queryCache;
+    }
+
+    /** Create the cache ({@code max_size >= 1}, python default 128)
+     *  or re-enable an existing one (size kept, as python does).
+     *  @throws IllegalArgumentException when {@code maxSize < 1}
+     *          on creation (python {@code ValueError}). */
+    public QueryCache enableQueryCache(int maxSize) {
+        if (queryCache == null) {
+            queryCache = new QueryCache(maxSize);
+        } else {
+            queryCache.enabled = true;
+        }
+        return queryCache;
+    }
+
+    /** Same with python's default size (128). */
+    public QueryCache enableQueryCache() {
+        return enableQueryCache(128);
+    }
+
+    /** Disable lookups/puts but keep entries and counters. */
+    public void disableQueryCache() {
+        if (queryCache != null) {
+            queryCache.enabled = false;
+        }
+    }
+
+    /** Drop cached entries for one collection; {@code null}/empty
+     *  drops everything. */
+    public void invalidateCache(String collection) {
+        if (queryCache != null) {
+            queryCache.invalidate(collection);
+        }
+    }
+
+    public boolean importFrom(String path, ImportMode mode) {
+        if (path == null || mode == null) return false;
+        String text;
+        try {
+            text = java.nio.file.Files.readString(
+                    java.nio.file.Path.of(path));
+        } catch (java.io.IOException | java.nio.file.InvalidPathException e) {
+            return false;
+        }
+
+        // parse into a temporary in-memory database (the parser
+        // enforces the _id policy; the incoming _meta stays local)
+        Database tmp = Database.memory();
+        if (!Json.parse(tmp, text)) return false;
+
+        if (mode == ImportMode.REPLACE) {
+            while (!collections.isEmpty()) {
+                drop(collections.get(collections.size() - 1).name());
+            }
+            invalidateCache(null);   // every cached entry
+        }
+        ImportMode rowMode = (mode == ImportMode.UPSERT)
+                ? ImportMode.UPSERT : ImportMode.MERGE;
+        for (int i = 0; i < tmp.collectionCount(); i++) {
+            Collection src = tmp.collectionAt(i);
+            if (src.name().equals("_meta")) continue;
+            Collection dst = collection(src.name()); // creates if missing
+            java.util.ArrayList<Doc> rows = new java.util.ArrayList<>();
+            for (int k = 0; k < src.docCount(); k++)
+                rows.add(src.docAt(k).copy());
+            dst.importRows(rows, rowMode, true);
+        }
+        return true;
+    }
+
     public boolean compact() {
         if (path.isEmpty()) {
             dirty = false;
@@ -358,7 +447,16 @@ public final class Database implements AutoCloseable {
                 return LoadResult.UNUSABLE;
             }
             if (json.isEmpty()) return LoadResult.OK;
-            if (!Json.parse(this, json)) {
+            boolean parsed;
+            try {
+                parsed = Json.parse(this, json);
+            } catch (RuntimeException e) {
+                /* index restore violation (UniqueException) follows the
+                 * same documented policy as a parse error: predictable
+                 * state = empty database */
+                parsed = false;
+            }
+            if (!parsed) {
                 // invalid file: predictable state = empty database
                 collections.clear();
                 return LoadResult.INVALID_CONTENT;

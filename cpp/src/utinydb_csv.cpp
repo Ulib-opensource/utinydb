@@ -133,6 +133,11 @@ void put_value(std::string& out, const Value *v, char d, bool escape)
     } else if (const auto *f = std::get_if<double>(v)) {
         if (std::isfinite(*f)) out += format_double(*f);
                                           /* non-finite -> empty cell */
+    } else if (std::holds_alternative<std::shared_ptr<Doc>>(*v) ||
+               std::holds_alternative<std::shared_ptr<ValueArray>>(
+                   *v)) {
+        /* nested value: JSON cell, quoted like any string */
+        put_string(out, detail_json_value(*v), d, escape);
     } else if (const auto *s = std::get_if<std::string>(v)) {
         put_string(out, *s, d, escape);
     }
@@ -405,6 +410,7 @@ int Collection::from_csv(const std::string& text, const CsvOptions& opts)
         used.push_back(id);
         docs_.push_back(std::make_unique<Doc>(std::move(p.doc)));
     }
+    if (!parsed.empty() && db_) db_->invalidate_cache(name_);
     auto_save();
     return static_cast<int>(parsed.size());
 }

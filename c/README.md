@@ -1,10 +1,12 @@
 # UTinyDB (C)
 
-Lightweight JSON document database in C11. Zero external dependencies beyond
-the U* ecosystem.
+Lightweight JSON document database in C11. Zero external dependencies
+beyond the U* ecosystem. Same file format and API vocabulary as the
+[Python](../python/), [C++](../cpp/), [Java](../java/) and
+[PHP](../php/) builds.
 
 ```bash
-make test           # build + run the test suite (108 tests)
+make test           # build + run the test suite (173 tests)
 make test-asan      # AddressSanitizer + UBSan
 make test-threaded  # thread-safety mode (UTINYDB_THREAD_SAFE)
 make bench          # micro-benchmarks
@@ -13,6 +15,26 @@ make shared         # build/libutinydb/shared/libutinydb.so
 make install        # PREFIX=/usr/local (header + lib + pkg-config)
 cmake -B build && cmake --build build && ctest --test-dir build
 ```
+
+Documentation style: **Doxygen blocks in the public header**
+(`/** @brief … @param … @return … */` on declarations in
+`include/utinydb.h` — the header is the API reference, implementation
+notes live in the `.c` files; the convention of Zephyr, libcurl and
+GLib). This README is the narrative reference: concepts, contracts,
+ownership and guarantees.
+
+## Contents
+
+1. [Quick start](#quick-start)
+2. [API summary](#api-summary)
+   - [Database](#database) · [Errors](#errors--never-silent) · [Collections](#collections)
+   - [Documents](#documents-udoc) · [CRUD & results](#crud--results) · [Aggregations](#aggregations)
+   - [Indexes](#indexes) · [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
+   - [Query cache](#query-cache) · [Atomic operations](#atomic-operations-ops)
+3. [Ownership table](#ownership-table) · [Complexity](#complexity)
+4. [File format](#file-format) · [`_id` policy](#id-policy) · [Concurrency](#concurrency)
+5. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Build & integration](#build--integration)
+6. [Failure model](#failure-model--invariants) · [When NOT to use](#when-not-to-use) · [Licence](#licence)
 
 ## Quick Start
 
@@ -60,8 +82,8 @@ Advanced queries (operators + DNF groups):
 ```c
 UQuery *q = uq_new();
 uq_add_int(q, UQ_GTE, "age", 18);      /* AND ... */
-uq_add_str(q, UQ_EQ,  "role", "admin");
-uq_group(q);                           /* ... OR ... */
+uq_add_str(q, UQ_EQ,  "role", "admin");/* ... OR ... */
+uq_group(q);
 uq_add_int(q, UQ_LT,  "age", 10);
 
 UVec *r = ucol_find_where(users, q);   /* internal pointers */
@@ -81,11 +103,13 @@ uq_free(q);
 ```
 
 The JSON file is human-readable and versioned (identical across the
-Python/C/C++ implementations):
+five implementations):
 
 ```json
 {
-  "_meta": {"version": 1},
+  "_meta": { "version": 1,
+             "indexes": { "users": [
+               {"fields": ["email"], "unique": true} ] } },
   "users": [
     {"_id": 1, "name": "Alice", "age": 25, "role": "admin"}
   ]
@@ -119,9 +143,9 @@ UTinyDBErr utinydb_validate_file(path);         /* typed check, no open */
 void     utinydb_set_allocator(malloc, realloc, free);   /* global hooks */
 ```
 
-`UTinyDBOptions`: `pretty`, `auto_save`, `backup_on_save` (keeps `path.bak`),
-`read_only` (all disk writes refused with `UTINYDB_ERR_READONLY`),
-`max_file_bytes` (default 256 MiB).
+`UTinyDBOptions`: `pretty`, `auto_save`, `backup_on_save` (keeps
+`path.bak`), `read_only` (all disk writes refused with
+`UTINYDB_ERR_READONLY`), `max_file_bytes` (default 256 MiB).
 
 ### Errors — never silent
 
@@ -129,7 +153,7 @@ void     utinydb_set_allocator(malloc, realloc, free);   /* global hooks */
 typedef enum {
     UTINYDB_OK, UTINYDB_ERR_NULL, UTINYDB_ERR_IO, UTINYDB_ERR_JSON,
     UTINYDB_ERR_INVALID, UTINYDB_ERR_VERSION, UTINYDB_ERR_MEMORY,
-    UTINYDB_ERR_READONLY
+    UTINYDB_ERR_READONLY, UTINYDB_ERR_CONSTRAINT, UTINYDB_ERR_HOOK
 } UTinyDBErr;
 ```
 
@@ -141,15 +165,18 @@ typedef enum {
 | duplicate / non-positive / non-int `_id` | `open` → NULL, `ERR_INVALID` |
 | `_id` missing in file | repaired (auto-assigned) |
 | Collection name invalid or `_meta` | NULL + `ERR_INVALID` |
+| Schema / FK / unique-index violation | `-1`/`0` + `ERR_CONSTRAINT` |
+| A before/after hook aborted the call | `ERR_HOOK` |
 | Permission denied / disk full / mkdir missing | `0` + `ERR_IO` |
 | Read-only database write | `0` + `ERR_READONLY` |
 | NULL argument | graceful `0`/NULL + `ERR_NULL` |
 | Allocation failure | message on stderr + `exit(1)` (documented) |
 
-Return conventions: `1` success / `0` failure (or a count where documented);
-`ucol_update_by_id` and `ucol_delete_by_id` return `1`/`0`/`-1`
-(updated/absent/invalid args). `utinydb_last_error()` records the last
-*failing* call and stays until `utinydb_clear_error()`.
+Return conventions: `1` success / `0` failure (or a count where
+documented); `ucol_update_by_id` and `ucol_delete_by_id` return
+`1`/`0`/`-1` (updated/absent/invalid args). `utinydb_last_error()`
+records the last *failing* call and stays until
+`utinydb_clear_error()`.
 
 ### Collections
 
@@ -202,8 +229,8 @@ int         udoc_matches(doc, query);           /* NULL/empty query = all */
 
 **Conversion policy**: `get_dbl(int)` → `25.0`; `get_int(double)` truncates
 toward zero (`25.9` → `25`); wrong/non-numeric type → `0`/`0.0`/`NULL`.
-`try_get_*` require the exact type. Strings returned by getters are owned by
-the doc and invalidated by any subsequent mutation.
+`try_get_*` require the exact type. Strings returned by getters are owned
+by the doc and invalidated by any subsequent mutation.
 
 ### CRUD & results
 
@@ -242,11 +269,162 @@ size_t ucol_count_field(col, field);           /* docs where field exists */
 Missing and non-numeric values are skipped; empty collection → `*_out`
 returns 0. Mixed int/double are summed/averaged as doubles.
 
-### Nested values
+### Indexes
 
-`UVal` supports `UTDB_OBJECT` (a child `UDoc`) and `UTDB_ARRAY` (a `UVec`
-of `UVal`) — stored and round-tripped faithfully, including cross-language
-files. Queries stay top-level (documented): no dot-paths into nested values.
+Per-collection field indexes (python `index.py` parity), **persisted in
+`_meta.indexes`** and rebuilt eagerly at open — `0` = ok, `-1` = error
+(`utinydb_last_error()` explains which).
+
+```c
+const char *fields[] = {"email"};
+ucol_create_index(users, fields, 1);           /* non-unique */
+ucol_create_unique_index(users, fields, 1);    /* unique */
+
+const char *comp[] = {"city", "age"};
+ucol_create_index(users, comp, 2);             /* composite, ordered key */
+
+UIndexInfo info[8];
+size_t n = ucol_indexes(users, info, 8);       /* declared indexes */
+/* info[i].fields[], info[i].n_fields, info[i].unique */
+
+ucol_drop_index(users, fields, 1);             /* unknown = no-op */
+```
+
+Semantics (identical in Python / C++):
+
+* **Key** = canonical tuple of the field values **in declaration order**;
+  dot paths walk into nested objects (`counters.views`); a missing field
+  is a distinct `M` sentinel (never equal to null). Numbers are
+  canonical (`5` ≡ `5.0`) so int/double lookups match.
+* **Unique**: a second document with the same key fails the operation
+  with `UTINYDB_ERR_CONSTRAINT` (`UniqueError` < `ConstraintError` in
+  python) — checked **before** the document is stored. Creating a unique
+  index over data that already violates it returns `-1`, sets
+  `ERR_CONSTRAINT` and the index is **not stored**.
+* Maintenance: insert checks unique first then appends to every index;
+  update rebuilds after commit; delete removes the old key; `clear()`
+  resets the whole registry (python parity).
+* On open, `_meta.indexes` is restored and every index rebuilt from the
+  documents; a violation makes `utinydb_open()` fail (NULL) — a
+  hand-edited corrupt file is refused, never half-loaded.
+* `ucol_find()` accelerates equality lookups on a declared single field
+  or on a composite fully covered by the condition (declared order or
+  same set); otherwise a normal scan runs — results are identical
+  (`test_index_same_results`).
+
+### Schema + foreign keys
+
+Optional per-collection validation (python `schema.py` parity), off
+by default.
+
+```c
+ucol_schema_json(users,
+    "{\"age\": \"int\","
+    " \"name\": {\"type\": \"str\", \"required\": true},"
+    " \"plan\": {\"type\": \"str\", \"default\": \"free\"},"
+    " \"role\": {\"in\": [\"admin\", \"user\"]},"
+    " \"score\": {\"type\": [\"int\", \"float\"]}}");
+ucol_schema_check(users, "age", my_check_fn, NULL);   /* callable */
+ucol_foreign_key(players, "team", "teams", "code");   /* NULL = _id */
+const char *fields[16];
+size_t n = ucol_schema_fields(users, fields, 16);
+```
+
+Rules (python `FieldRule`):
+
+- `required` — missing/None value rejected on insert (default false).
+- `default` — applied **on insert only** (never back-fills on
+  update) and checked against the type at declaration
+  (python `QueryError`).
+- type — `bool` is **not** accepted for `int` fields; `int` **is**
+  accepted for `float`/`double` fields (documented strictness).
+- `in` — value must be one of the listed values.
+- `check` — arbitrary predicate/callable, must return true.
+
+Foreign keys are validated on **insert/update only** — no cascade, no
+referential repair on delete ("light FK"): a value must exist in
+`ref_collection.ref_field` (default `_id`); None/absent is allowed.
+
+Schemas are **session-level**: they are not persisted in the file
+format (reopening a database requires re-declaring them).
+
+Violations → `UTINYDB_ERR_CONSTRAINT` (python `ConstraintError`).
+
+### Hooks (before/after)
+
+Per-collection middleware (`HookManager` python parity): callbacks
+fire in registration order around `insert`, `update` and `delete`.
+
+```c
+static int add_status(void *user, UDoc *doc, UDoc **repl) {
+    udoc_set_str(doc, "status", "active");
+    return 0;                    /* non-zero aborts the operation */
+}
+ucol_register_hook(col, UTINYDB_HOOK_BEFORE_INSERT, add_status, NULL);
+ucol_register_ops_hook(col, UTINYDB_HOOK_BEFORE_UPDATE, ops_fn, NULL);
+```
+
+- `before_insert` / `before_update` receive a mutable payload and
+  may substitute a new document through `*replacement` (ownership
+  transfers); `before_delete` observes only. `after_*` observe only.
+- A non-zero return aborts with `UTINYDB_ERR_HOOK` — work already
+  committed earlier in the same call stays committed (python
+  exceptions propagate the same way).
+- The ops path (`ucol_update_ops`) runs ops hooks (read-only op
+  list) plus `after_update` per document.
+- `clear()` does not fire delete hooks (python's `clear()` either).
+
+### Query cache
+
+Optional LRU result cache (`QueryCache` python parity), off by
+default.
+
+```c
+utinydb_enable_query_cache(db, 128);   /* 0 = ok, size < 1 = -1 */
+long h = utinydb_query_cache_hits(db);
+long m = utinydb_query_cache_misses(db);
+long n = utinydb_query_cache_size(db);
+utinydb_disable_query_cache(db);       /* keeps entries + counters */
+utinydb_clear_query_cache(db);
+```
+
+`ucol_find()` is cached; `ucol_find_all()` (NULL condition) and
+`ucol_query()` (UQuery builder) are not.
+
+- Only **document conditions** are cached: `find_all` / `NULL`
+  condition mirrors python's non-dict condition (never cached), and
+  the `UQuery`/`Query` builder path is never cached either (python's
+  fluent `Query` has no stable key).
+- Key = (collection, condition, options): any `FindOptions` change
+  (sort/limit/offset) is a separate entry.
+- LRU eviction beyond `max_size` (>= 1, else error); `disable`
+  keeps entries **and** hit/miss counters (python parity).
+- Entries **borrow the live handles** `find()` already returns and
+  are invalidated by every mutation of the affected collection
+  (`insert/update/delete/clear/import`, `drop` -> that collection,
+  `reload` -> everything) — a hit is always exactly what a fresh
+  find would return. Python deep-copies instead, because python
+  `find()` returns copies; here `find()` returns live handles by
+  contract, so mutating a hit mutates the stored document (the
+  usual live-handle caveat).
+
+### Atomic operations (ops)
+
+MongoDB-style update operators (`ops.*` python parity), passed to
+`ucol_update_ops` — validated before anything is committed:
+
+```c
+UtOp ops[4];
+ops[0] = utdb_op_set("role", uval_str("admin", -1));
+ops[1] = utdb_op_increment("score", uval_int(10));
+ops[2] = utdb_op_unset("temp");
+ops[3] = utdb_op_push("tags", uval_str("vip", -1));
+int n = ucol_update_ops(col, query, ops, 4);   /* dot paths work */
+```
+
+Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
+`add_to_set`, `min`, `max`, `toggle`, `current_timestamp`,
+`rename_field`, `remove_field` (13, one per language).
 
 ## Ownership table
 
@@ -267,9 +445,9 @@ files. Queries stay top-level (documented): no dot-paths into nested values.
 **Invalidation**: `UDoc *` internal pointers are invalidated by
 `ucol_delete*`, `ucol_clear`, `ucol_reload`/`utinydb_reload`,
 `utinydb_drop` and `utinydb_close`. Strings from `udoc_get_str` are
-invalidated by any mutation of that document. `UCollection *` is invalidated
-by `utinydb_drop`/`utinydb_close`. `utinydb_path()` is invalidated by
-`save_as`/`close`.
+invalidated by any mutation of that document. `UCollection *` is
+invalidated by `utinydb_drop`/`utinydb_close`. `utinydb_path()` is
+invalidated by `save_as`/`close`.
 
 ## Complexity
 
@@ -278,32 +456,32 @@ by `utinydb_drop`/`utinydb_close`. `utinydb_path()` is invalidated by
 | `udoc_set_*` | O(fields) lookup (≤ small const) | amortised O(1) |
 | `ucol_insert` | O(1) amortised (+ clone O(doc)) | +1 doc copy |
 | `ucol_insert_many` | O(n) + one save at the end | preallocated |
-| `ucol_find` | O(docs × query fields) linear scan | O(matches) |
+| `ucol_find` | O(docs × query fields) linear scan, **O(k) with a covering index** | O(matches) |
 | `ucol_query` sort | O(m log m) for m matches | O(m) |
 | `ucol_update/delete` | O(docs × query fields) | in place |
 | `utinydb_save` | O(file size), atomic | one JSON buffer |
 | `utinydb_reload` | O(file size) | one JSON buffer |
 
-No indexes in v1 — see Roadmap.
-
 ## File format
 
 ```json
 {
-  "_meta": { "version": 1 },
+  "_meta": { "version": 1,
+             "indexes": { "<collection>": [
+               {"fields": [...], "unique": bool} ] } },
   "<collection>": [ {"_id": 1, ...}, ... ]
 }
 ```
 
 * Root is always an object; each collection is always an array of objects.
 * `_meta` is reserved (`utinydb_collection(db, "_meta")` → NULL).
-* `_id`: positive int32, unique per collection; missing → repaired at load;
-  duplicate/non-int/≤0 → load fails. `next_id = max(_id) + 1`.
+* `_id`: positive int32, unique per collection; missing → repaired at
+  load; duplicate/non-int/≤0 → load fails. `next_id = max(_id) + 1`.
 * On disk values: null/bool/int/double/string + nested object/array.
   Strings: standard JSON escapes + `\uXXXX` (BMP, surrogate pairs → UTF-8).
 * **Version compatibility**: files without `_meta` load as v1; unknown
   `_meta` members are ignored; a *newer* `version` is rejected
-  (`ERR_VERSION`). Files written by any of the three UTinyDB
+  (`ERR_VERSION`). Files written by any of the five UTinyDB
   implementations are mutually readable.
 
 ## Concurrency
@@ -350,7 +528,7 @@ saves, batches. Notes:
 | Target | Purpose |
 |---|---|
 | `make build` / `debug` | static `build/libutinydb.a` (release/debug) |
-| `make test` | 108 tests, `-Werror -Wall -Wextra -Wpedantic -Wconversion` |
+| `make test` | 173 tests, `-Werror -Wall -Wextra -Wpedantic -Wconversion` |
 | `make test-asan` | ASan + UBSan |
 | `make test-threaded` | `UTINYDB_THREAD_SAFE` suite |
 | `make test-valgrind` | requires `valgrind` installed |
@@ -379,9 +557,10 @@ is untested — UTF-8 paths on Windows are a documented limitation.
 Big datasets, multi-process writers, ACID transactions, ad-hoc analytical
 queries → use **SQLite**. UTinyDB is **not ACID**: commits are atomic at the
 *file* level (you get a complete old or new file), but there is no
-rollback of in-memory mutations and no isolation between writers. UTinyDB targets small/medium configs, prototypes,
-tests and tools that benefit from a human-readable JSON file. Recommended
-limits: ≤ ~100k documents, ≤ ~50 MB file (hard guard: 256 MB by default).
+rollback of in-memory mutations and no isolation between writers. UTinyDB
+targets small/medium configs, prototypes, tests and tools that benefit
+from a human-readable JSON file. Recommended limits: ≤ ~100k documents,
+≤ ~50 MB file (hard guard: 256 MB by default).
 
 ## CSV (RFC 4180)
 
@@ -415,11 +594,36 @@ values in `[1, INT_MAX]` are preserved.
 **Limits**: no delimiter sniffing, no `#` comments, header required at
 import, single-byte delimiter.
 
+## JSON Lines (JSONL)
+
+One JSON document per line (`utdb-jsonl` spec v1 — identical in all
+five builds): a compact, stream-friendly export, plus row-level
+import with `_id` preservation (python `to_jsonl` / `from_jsonl`).
+
+```c
+int rc = ucol_to_jsonl(col, "users.jsonl");        /* 0 = ok */
+int n  = ucol_from_jsonl(col, "users.jsonl",
+                         UTINYDB_IMPORT_MERGE, 1); /* n rows, -1 = err */
+int rc = utinydb_import_from(db, "backup.json",
+                             UTINYDB_IMPORT_REPLACE);
+```
+
+- Modes: `merge` (skip existing `_id`), `upsert` (update by `_id`),
+  `replace` (clear target first) — `UtImportMode`.
+- `preserve_id`: a valid positive integer `_id` from the row is kept
+  (and `next_id` bumped past it); anything else gets an auto id.
+- Blank lines are skipped; an invalid JSON line aborts the whole
+  import with nothing applied (`UTINYDB_ERR_JSON`). Missing file →
+  `UTINYDB_ERR_IO`, invalid mode → `UTINYDB_ERR_INVALID`.
+- `utinydb_import_from` parses the other file into a temporary
+  in-memory database: its `_meta` (indexes/format version) is ignored,
+  `replace` drops every local table, rows keep their `_id`.
+
 ## Roadmap / deliberately deferred (TDL items)
 
 | Item | Decision |
 |---|---|
-| Field indexes (TDL 171–179) | **Deferred**: linear scan documented; "ne pas ajouter d'index trop tôt si la lib vise tiny" — indexes need reload reconstruction + maintenance, planned for v2. |
+| Field indexes (TDL 171–179) | **Done (F6)**: single/composite/unique indexes, persisted in `_meta.indexes`, rebuilt at open, `ucol_find` acceleration — see [Indexes](#indexes). |
 | Real transactions (TDL 182–187) | **Not in v1**: batch mode instead (pause/resume auto-save); rollback would need a snapshot/WAL — "pour v1, documenter no transactions". Atomic *file* writes already prevent torn files. |
 | Meson build (TDL 282) | Skipped: the U* ecosystem uses Make (+ CMake here); "seulement si ton écosystème l'utilise". |
 | Valgrind (TDL 201/311) | Target exists (`make test-valgrind`); valgrind is not installed in this sandbox — ASan+UBSan cover the same ground. |
@@ -430,15 +634,17 @@ import, single-byte delimiter.
 
 * **1.0.0** — first release: typed errors (`UTinyDBErr` + `last_error` +
   `strerror`), atomic saves (tmp+fsync+rename), versioned `_meta` format
-  (cross-language with Python/C++), strict parser (depth/size limits,
-  `\uXXXX` + surrogates, trailing-garbage rejection), `_id` policy
+  (cross-language with Python/C++/Java/PHP), strict parser (depth/size
+  limits, `\uXXXX` + surrogates, trailing-garbage rejection), `_id` policy
   (repair/protect/validate), query engine (10 operators, DNF groups,
   sort/limit/offset/projection via `UResult`), nested object/array values,
   batch mode + dirty tracking, backup/read-only/save-as options, custom
   allocator hooks, compile-time thread safety, `utinydb_validate_file`,
   aggregation `_out` variants, size_t counts, const-correct API, opaque
-  types, 108 tests (incl. ASan, threaded, fuzz, fixtures, invariants),
-  benchmarks, pkg-config/CMake/shared/install.
+  types, field indexes (single/composite/unique, persisted + rebuilt at
+  open), CSV/JSONL, hooks, query-cache, schema/FK support, 173 tests
+  (incl. ASan, threaded, fuzz, fixtures, invariants), benchmarks,
+  pkg-config/CMake/shared/install.
 
 ## Specs
 
@@ -454,7 +660,10 @@ import, single-byte delimiter.
 | `_id` policy (repair, immutable, validated) | OK |
 | Custom allocator + documented OOM model | OK |
 | `UTINYDB_THREAD_SAFE` + threaded tests | OK |
-| 96 tests passing (incl. ASan/UBSan) | OK |
+| Field indexes (single/composite/unique, persisted) | OK |
+| CSV RFC 4180 + JSONL + import/export | OK |
+| Hooks, query cache, schema + FK, atomic ops | OK |
+| 173 tests passing (incl. ASan/UBSan) | OK |
 
 ## Licence
 

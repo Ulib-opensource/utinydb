@@ -42,6 +42,7 @@ final class Database
     private string $path = '';
     /** @var list<Collection> */
     private array $collections = [];
+    private ?QueryCache $queryCache = null;
     private bool $autoSave = true;
     private bool $pretty = true;
     private bool $backup = false;
@@ -150,6 +151,7 @@ final class Database
         foreach ($this->collections as $i => $c) {
             if ($c->name() === $name) {
                 array_splice($this->collections, $i, 1);
+                $this->invalidateCache($name);
                 $this->dirty = true;
                 if ($this->autoSave && $this->batchDepth === 0 && !$this->readOnly) {
                     $this->save();
@@ -207,6 +209,7 @@ final class Database
             return true;
         }
         $this->collections = [];
+        $this->invalidateCache(null);   // everything (python reload)
         $r = $this->loadFromFile();
         if ($r === self::LOAD_OK) {
             $this->dirty = false;
@@ -229,7 +232,99 @@ final class Database
      * Rewrite the file in canonical compact form (and, on success,
      * drop the dirty flag). No-op true for in-memory databases.
      */
-    public function compact(): bool
+        /**
+     * Import another UTinyDB JSON file (python {@code import_from}).
+     * The incoming file's {@code _meta} is ignored (indexes/version
+     * stay local). {@code 'replace'} clears every table first; the
+     * row mode is {@code 'upsert'} when {@code $mode} is upsert,
+     * otherwise merge. Rows keep their valid {@code _id} values.
+     *
+     * @return bool true on success, false on bad args / I/O / parse
+     */
+    /* ============================================================ */
+    /* Query cache (python QueryCache parity)                       */
+    /* ============================================================ */
+
+    /** Null until enableQueryCache() is called. */
+    public function queryCache(): ?QueryCache
+    {
+        return $this->queryCache;
+    }
+
+    /**
+     * Create the cache (maxSize >= 1, python default 128) or
+     * re-enable an existing one (size kept, as python does).
+     *
+     * @throws \InvalidArgumentException when maxSize < 1 on creation
+     *         (python ValueError)
+     */
+    public function enableQueryCache(int $maxSize = 128): QueryCache
+    {
+        if ($this->queryCache === null) {
+            $this->queryCache = new QueryCache($maxSize);
+        } else {
+            $this->queryCache->enabled = true;
+        }
+        return $this->queryCache;
+    }
+
+    /** Disable lookups/puts but keep entries and counters. */
+    public function disableQueryCache(): void
+    {
+        if ($this->queryCache !== null) {
+            $this->queryCache->enabled = false;
+        }
+    }
+
+    /** Drop cached entries for one collection; null/'' drops
+     *  everything. */
+    public function invalidateCache(?string $collection): void
+    {
+        if ($this->queryCache !== null) {
+            $this->queryCache->invalidate($collection);
+        }
+    }
+
+    public function importFrom(string $path, string $mode): bool
+    {
+        if (!in_array($mode, ['merge', 'upsert', 'replace'], true)) {
+            return false;
+        }
+        $text = @file_get_contents($path);
+        if ($text === false) {
+            return false;
+        }
+
+        // parse into a temporary in-memory database (the parser
+        // enforces the _id policy; the incoming _meta stays local)
+        $tmp = self::memory();
+        if (!Json::parse($tmp, $text)) {
+            return false;
+        }
+
+        if ($mode === 'replace') {
+            while (!empty($this->collections)) {
+                $last = $this->collections[array_key_last($this->collections)];
+                $this->drop($last->name());
+            }
+            $this->invalidateCache(null);   // every cached entry
+        }
+        $rowMode = $mode === 'upsert' ? 'upsert' : 'merge';
+        foreach ($tmp->collections as $src) {
+            if ($src->name() === '_meta') {
+                continue;
+            }
+            $dst = $this->collection($src->name()); // creates if missing
+            $rows = [];
+            for ($k = 0; $k < $src->docCount(); $k++) {
+                $rows[] = $src->docAt($k)->copy();
+            }
+            $dst->importRows($rows, $rowMode, true);
+        }
+        return true;
+    }
+
+public function compact(): bool
     {
         if ($this->path === '') {
             $this->dirty = false;
@@ -386,7 +481,14 @@ final class Database
         if ($json === '') {
             return self::LOAD_OK;
         }
-        if (!Json::parse($this, $json)) {
+        try {
+            $ok = Json::parse($this, $json);
+        } catch (UniqueError $e) {
+            // index restore violation: same documented policy as a
+            // parse error — predictable state = empty database
+            $ok = false;
+        }
+        if (!$ok) {
             // invalid file: predictable state = empty database
             $this->collections = [];
             return self::LOAD_INVALID;

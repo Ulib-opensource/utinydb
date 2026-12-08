@@ -182,7 +182,9 @@ typedef enum {
     UTINYDB_ERR_INVALID = 4,  /* invalid document/_id/name in file */
     UTINYDB_ERR_VERSION = 5,  /* file format version newer than this build */
     UTINYDB_ERR_MEMORY  = 6,  /* allocation failure (fatal: process exits) */
-    UTINYDB_ERR_READONLY= 7   /* database opened read-only, write refused */
+    UTINYDB_ERR_READONLY= 7,  /* database opened read-only, write refused */
+    UTINYDB_ERR_CONSTRAINT= 8 /* immutable field / constraint violated */,
+    UTINYDB_ERR_HOOK      = 9  /* a before/after hook aborted the call */
 } UTinyDBErr;
 
 /* Human-readable text for an error code (never NULL) */
@@ -515,6 +517,277 @@ UTINYDB_API int ucol_from_csv(UCollection *col, const char *text,
 /* Import a CSV file. Same return as ucol_from_csv (-1 on I/O too). */
 UTINYDB_API int ucol_import_csv(UCollection *col, const char *path,
                                 const UtCsvOptions *opts);
+
+/* ============================================================
+ * JSON Lines + database import (python to_jsonl/from_jsonl/
+ * Database.import_from parity)
+ * ============================================================ */
+
+/* Import modes (python: 'merge' | 'upsert' | 'replace'). */
+typedef enum {
+    UTINYDB_IMPORT_MERGE   = 0,  /* skip rows whose _id exists       */
+    UTINYDB_IMPORT_UPSERT  = 1,  /* update existing docs by _id      */
+    UTINYDB_IMPORT_REPLACE = 2   /* clear the target first           */
+} UtImportMode;
+
+/* Export one JSON document per line (streaming-friendly format).
+ * 0 on success, -1 on I/O or bad args (utinydb_last_error). */
+UTINYDB_API int ucol_to_jsonl(UCollection *col, const char *path);
+
+/* Import JSONL rows. Blank lines are skipped; an invalid line
+ * aborts the whole import (nothing applied, UTINYDB_ERR_JSON).
+ * mode: merge/upsert/replace. preserve_id keeps a valid positive
+ * integer "_id" from the row (python default: 1).
+ * Returns the number of rows processed, -1 on error. */
+UTINYDB_API int ucol_from_jsonl(UCollection *col, const char *path,
+                                UtImportMode mode, int preserve_id);
+
+/* Import another UTinyDB JSON file into this database.
+ * The incoming file's _meta is ignored (indexes/version stay local).
+ * replace = clear every table first; row mode is upsert when mode is
+ * UPSERT, otherwise merge. 0 on success, -1 on error. */
+UTINYDB_API int utinydb_import_from(UTinyDB *db, const char *path,
+                                    UtImportMode mode);
+
+/* ============================================================
+ * Aggregates & convenience — upsert / distinct / group_by / aliases
+ * ============================================================ */
+
+/* upsert: update the first document matching `query`, or insert `data`
+ * when nothing matches. Returns the stored document (internal pointer,
+ * do NOT free; invalidated by delete/clear/reload) or NULL on bad args. */
+UTINYDB_API UDoc *ucol_upsert(UCollection *col, const UDoc *query,
+                              const UDoc *data);
+
+/* Distinct values of `field` over matching docs (first-appearance order,
+ * missing fields skipped). Returns a vector of UVal: free each element
+ * with uval_free() then the vector with uvec_free(). */
+UTINYDB_API UVec *ucol_distinct(const UCollection *col, const char *field,
+                                const UDoc *query);
+
+/* Options for ucol_group_by (utinydb_group_opts_default to initialise).
+ * avg/sum/min/max name the numeric field to aggregate; NULL = off. */
+typedef struct {
+    int         with_count;    /* 1 = add an int "count" field        */
+    const char *avg_field;     /* -> "avg_<field>" (double)           */
+    const char *sum_field;     /* -> "sum_<field>" (int or double)    */
+    const char *min_field;     /* -> "min_<field>" (int or double)    */
+    const char *max_field;     /* -> "max_<field>" (int or double)    */
+} UGroupOpts;
+
+UTINYDB_API void utinydb_group_opts_default(UGroupOpts *opts);
+
+/* Group matching docs by `field`. Each row is a NEW document holding
+ * the group key under `field` plus the requested aggregates (numeric
+ * values only; missing/null/non-numeric skipped, empty -> null).
+ * Rows appear in first-appearance order of the keys.
+ * Returns a vector of owned UDoc* — free with uvec_free_clone(). */
+UTINYDB_API UVec *ucol_group_by(const UCollection *col, const char *field,
+                                const UDoc *query, const UGroupOpts *opts);
+
+/* ============================================================
+ * Atomic update operations (ops) — python operations.py parity
+ * ============================================================ */
+
+typedef enum {
+    UTDB_OP_INCREMENT = 1,      /* numeric add (missing = 0)       */
+    UTDB_OP_DECREMENT,          /* numeric subtract (missing = 0)  */
+    UTDB_OP_SET,                /* set field to value              */
+    UTDB_OP_UNSET,              /* remove field (alias of remove)  */
+    UTDB_OP_PUSH,               /* append to array (create if absent) */
+    UTDB_OP_PULL,               /* remove all equal values from array  */
+    UTDB_OP_ADD_TO_SET,         /* append only when not present    */
+    UTDB_OP_MIN,                /* set when current > value        */
+    UTDB_OP_MAX,                /* set when current < value        */
+    UTDB_OP_TOGGLE,             /* flip a boolean (missing = true) */
+    UTDB_OP_CURRENT_TIMESTAMP,  /* ISO-8601 local timestamp string */
+    UTDB_OP_REMOVE_FIELD,       /* remove field (alias of unset)   */
+    UTDB_OP_RENAME_FIELD        /* move old name -> new name       */
+} UOpType;
+
+/* One atomic operation. `field` is a TOP-LEVEL field name (dot paths
+ * are not supported yet); it must never be "_id" (immutable).
+ * `field2` is used by UTDB_OP_RENAME_FIELD only.
+ * The value-bearing constructors TAKE OWNERSHIP of `value` — pass
+ * uval_str()/uval_int()/... directly and release the operation with
+ * utinydb_op_free() once done (never free the value yourself). */
+typedef struct {
+    UOpType     type;
+    const char *field;
+    const char *field2;
+    UVal        value;
+    double      amount;
+} UOp;
+
+UTINYDB_API UOp utinydb_op_increment(const char *field, double amount);
+UTINYDB_API UOp utinydb_op_decrement(const char *field, double amount);
+UTINYDB_API UOp utinydb_op_set(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_unset(const char *field);
+UTINYDB_API UOp utinydb_op_push(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_pull(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_add_to_set(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_min(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_max(const char *field, UVal value);
+UTINYDB_API UOp utinydb_op_toggle(const char *field);
+UTINYDB_API UOp utinydb_op_current_timestamp(const char *field);
+UTINYDB_API UOp utinydb_op_remove_field(const char *field);
+UTINYDB_API UOp utinydb_op_rename_field(const char *old_name,
+                                        const char *new_name);
+
+/* Apply a list of ops to every doc matching `query` (or to one doc by
+ * id). The change is built on a copy first and only then committed in
+ * place — a rejected payload never leaves a half-modified document.
+ * Any op targeting "_id" is rejected BEFORE anything is applied:
+ * returns -1 + UTINYDB_ERR_CONSTRAINT. Returns the number of updated
+ * docs, 0 when nothing matched. */
+UTINYDB_API int ucol_update_ops(UCollection *col, const UDoc *query,
+                                const UOp *ops, size_t count);
+UTINYDB_API int ucol_update_by_id_ops(UCollection *col, int id,
+                                      const UOp *ops, size_t count);
+/* Release the value held by an operation (safe on any op). */
+UTINYDB_API void utinydb_op_free(UOp *op);
+
+/* ============================================================
+ * Indexes (python index.py parity) — PERSISTED in _meta.indexes
+ * ============================================================ */
+
+/* One index descriptor returned by ucol_indexes(). */
+typedef struct {
+    const char *const *fields;   /* borrowed from the collection */
+    size_t              n_fields;
+    int                 unique;
+} UIndexInfo;
+
+/* Create/replace an index on one or more fields (dot paths walk
+ * into nested objects — python _resolve). 0 = ok, -1 = error
+ * (unique violation on existing data: UTINYDB_ERR_CONSTRAINT —
+ * python UniqueError < ConstraintError). */
+UTINYDB_API int ucol_create_index(UCollection *col,
+                                  const char *const *fields,
+                                  size_t n);
+UTINYDB_API int ucol_create_unique_index(UCollection *col,
+                                         const char *const *fields,
+                                         size_t n);
+
+/* Remove an index (unknown index = no-op, 0). */
+UTINYDB_API int ucol_drop_index(UCollection *col,
+                                const char *const *fields, size_t n);
+
+/* Declared indexes — fills up to cap, returns the total. */
+UTINYDB_API size_t ucol_indexes(const UCollection *col,
+                                UIndexInfo *out, size_t cap);
+
+/* ============================================================
+ * Schema + light foreign keys (python schema.py parity)
+ * ============================================================ */
+
+/* Session-level: schemas are NOT persisted in the file format.
+ * Spec JSON: {"age": "int", "name": {"type": "str", "required":
+ * true}, "plan": {"type": "str", "default": "free"}, "role": {"in":
+ * ["admin", "user"]}, "score": {"type": ["int", "float"]}}
+ * Type names: null bool int double|float string|str object array.
+ * Rules: required (missing/None rejected), default (insert only,
+ * checked against the type at declaration — python QueryError ->
+ * UTINYDB_ERR_INVALID), type (bool is NOT accepted for int fields;
+ * int IS accepted for double fields), in (allowed list), check
+ * (attach with ucol_schema_check). FKs are validated on
+ * insert/update only — no cascade, no repair on delete ("light
+ * FK"). ConstraintError -> UTINYDB_ERR_CONSTRAINT. */
+
+/* Declare (or replace) schema fields from a JSON spec. 0 = ok,
+ * -1 on bad args/spec (utinydb_last_error). */
+UTINYDB_API int ucol_schema_json(UCollection *col,
+                                 const char *spec_json);
+
+/* Attach a check callable to a field (declared or bare). */
+UTINYDB_API int ucol_schema_check(
+    UCollection *col, const char *field,
+    int (*fn)(void *user, const UVal *value), void *user);
+
+/* Light foreign key: value must exist in ref_collection.ref_field
+ * (NULL = "_id"). Validated on insert/update only. */
+UTINYDB_API int ucol_foreign_key(UCollection *col, const char *field,
+                                 const char *ref_collection,
+                                 const char *ref_field);
+
+/* Declared field names — fills up to cap, returns the total. */
+UTINYDB_API size_t ucol_schema_fields(const UCollection *col,
+                                      const char **out, size_t cap);
+
+/* ============================================================
+ * Hooks (python HookManager / collection.before|after parity)
+ * ============================================================ */
+
+typedef enum {
+    UTINYDB_HOOK_BEFORE_INSERT = 0,
+    UTINYDB_HOOK_AFTER_INSERT  = 1,
+    UTINYDB_HOOK_BEFORE_UPDATE = 2,
+    UTINYDB_HOOK_AFTER_UPDATE  = 3,
+    UTINYDB_HOOK_BEFORE_DELETE = 4,
+    UTINYDB_HOOK_AFTER_DELETE  = 5
+} UtHookEvent;
+
+/* Document hook. `doc` is mutable for BEFORE_INSERT / BEFORE_UPDATE
+ * (the incoming document resp. a per-document copy of the update
+ * payload). For those two events a hook may substitute a NEW
+ * document through *replacement (caller-owned, e.g. udoc_clone):
+ * ownership transfers — the original is freed by the library.
+ * AFTER_* / DELETE hooks observe only (replacement ignored).
+ * Return 0 to continue; non-zero ABORTS the operation with
+ * UTINYDB_ERR_HOOK (work already committed stays committed, exactly
+ * like a python exception propagating out of the hook). */
+typedef int (*UtDocHookFn)(void *user, UDoc *doc, UDoc **replacement);
+
+/* Op-list hook (UTINYDB_HOOK_BEFORE_UPDATE on the ops path only).
+ * The list is read-only; return non-zero to abort with
+ * UTINYDB_ERR_HOOK. Hooks fire in registration order. */
+typedef int (*UtOpsHookFn)(void *user, const UOp *ops, size_t count);
+
+/* Register a document hook for one event (0 = ok, -1 = bad args /
+ * invalid event / out of memory). Registration order = call order. */
+UTINYDB_API int ucol_register_hook(UCollection *col, UtHookEvent event,
+                                   UtDocHookFn fn, void *user);
+/* Register an op-list hook; event must be UTINYDB_HOOK_BEFORE_UPDATE
+ * (0 = ok, -1 = error). */
+UTINYDB_API int ucol_register_ops_hook(UCollection *col, UtHookEvent event,
+                                       UtOpsHookFn fn, void *user);
+
+/* ============================================================
+ * Query cache (python QueryCache parity)
+ * ============================================================ */
+
+/* Enable the query-result cache for this database (max_size >= 1,
+ * default 128). Only ucol_find() with a document condition is
+ * cached — ucol_query() takes the UQuery builder (python's fluent
+ * Query is never cached either). Invalidated automatically after
+ * any insert/update/delete/clear/import on the affected collection
+ * (drop -> that collection, reload -> everything).
+ * 0 = ok, -1 = bad args / max_size < 1 (UTINYDB_ERR_INVALID). */
+UTINYDB_API int utinydb_enable_query_cache(UTinyDB *db, int max_size);
+/* Disable lookups/puts but keep entries and hit/miss counters
+ * (python disable_query_cache). */
+UTINYDB_API void utinydb_disable_query_cache(UTinyDB *db);
+/* Drop every cached entry (counters untouched). */
+UTINYDB_API void utinydb_clear_query_cache(UTinyDB *db);
+/* Counters: 0 when no cache exists. */
+UTINYDB_API long utinydb_query_cache_hits(const UTinyDB *db);
+UTINYDB_API long utinydb_query_cache_misses(const UTinyDB *db);
+/* Number of cached entries (0 when disabled? no — python __len__
+ * counts entries regardless of enabled). */
+UTINYDB_API long utinydb_query_cache_size(const UTinyDB *db);
+/* 1 when a cache exists and lookups are enabled. */
+UTINYDB_API int utinydb_query_cache_enabled(const UTinyDB *db);
+
+/* Aliases (same behaviour, python-compatible names). */
+/* find() over all matching docs */
+UTINYDB_API UVec *ucol_search(const UCollection *col, const UDoc *query);
+/* clear() — 1 if docs were removed, 0 otherwise */
+UTINYDB_API int   ucol_truncate(UCollection *col);
+/* Deep copies of every document — free with uvec_free_clone() */
+UTINYDB_API UVec *ucol_to_list(const UCollection *col);
+/* insert_many() — returns the number of inserted docs */
+UTINYDB_API int   ucol_from_list(UCollection *col, const UDoc **docs,
+                                 size_t count);
 
 /* Current path (NULL for in-memory databases). Owned by the db;
  * invalidated by save_as()/close(). */

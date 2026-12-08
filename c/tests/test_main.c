@@ -15,6 +15,13 @@
 #include "test_invariants.c"
 #include "test_alloc.c"
 #include "test_csv.c"
+#include "test_agg.c"
+#include "test_ops.c"
+#include "test_jsonl.c"
+#include "test_hooks.c"
+#include "test_cache.c"
+#include "test_schema.c"
+#include "test_index.c"
 
 int main(void)
 {
@@ -111,6 +118,7 @@ int main(void)
     TEST(test_query_with_legacy_udoc);
     TEST(test_query_sort_limit_offset);
     TEST(test_query_projection);
+    TEST(test_query_dot_path);
     TEST(test_uresult_safety);
     TEST(test_find_clone_ownership);
     TEST(test_nested_values_roundtrip);
@@ -164,6 +172,89 @@ int main(void)
     TEST(test_csv_fixture_bom_semicolon);
     TEST(test_csv_fixture_injection_rfc4180);
     TEST(test_csv_write_matches_reader);
+
+
+    /* Aggregates & aliases */
+    printf("\n--- Aggregates ---\n");
+    TEST(test_upsert);
+    TEST(test_distinct);
+    TEST(test_group_by);
+    TEST(test_aliases);
+
+
+    /* Atomic operations */
+    printf("\n--- Atomic ops ---\n");
+    TEST(test_ops_increment_decrement);
+    TEST(test_ops_set_unset);
+    TEST(test_ops_push_pull_add);
+    TEST(test_ops_min_max_toggle);
+    TEST(test_ops_timestamp_rename_remove);
+    TEST(test_ops_id_immutable);
+    TEST(test_ops_update_by_id);
+
+    /* JSONL + import */
+    printf("\n--- JSONL ---\n");
+    TEST(test_jsonl_roundtrip);
+    TEST(test_jsonl_modes);
+    TEST(test_jsonl_errors);
+    TEST(test_jsonl_preserve_id);
+    TEST(test_import_from);
+
+    /* Hooks */
+    printf("\n--- Hooks ---\n");
+    TEST(test_hooks_before_insert);
+    TEST(test_hooks_after_insert);
+    TEST(test_hooks_before_update);
+    TEST(test_hooks_reject_insert);
+    TEST(test_hooks_reject_update);
+    TEST(test_hooks_replace_payload);
+    TEST(test_hooks_delete);
+    TEST(test_hooks_ops);
+    TEST(test_hooks_order);
+    TEST(test_hooks_by_id_paths);
+
+    /* Query cache */
+    printf("\n--- Query cache ---\n");
+    TEST(test_cache_hit);
+    TEST(test_invalidation);
+    TEST(test_invalidation_scoped);
+    TEST(test_disable_enable);
+    TEST(test_size_bound);
+    TEST(test_find_all_not_cached);
+    TEST(test_clear_and_counters);
+    TEST(test_drop_invalidates);
+    /* Schema + foreign keys */
+    TEST(test_required);
+    TEST(test_type);
+    TEST(test_bool_not_accepted_for_int);
+    TEST(test_int_accepted_for_float_field);
+    TEST(test_allowed_values);
+    TEST(test_default_applied_on_insert);
+    TEST(test_default_not_applied_on_update);
+    TEST(test_check_function);
+    TEST(test_validation_on_update);
+    TEST(test_failed_update_leaves_doc_intact);
+    TEST(test_schema_is_session_level);
+    TEST(test_bad_default_rejected);
+    TEST(test_fk_ok);
+    TEST(test_fk_missing_ref);
+    TEST(test_fk_none_allowed);
+    TEST(test_fk_default_refs_id);
+    TEST(test_fk_validated_on_update);
+    /* Indexes */
+    TEST(test_create_index);
+    TEST(test_index_find);
+    TEST(test_unique_index);
+    TEST(test_drop_index);
+    TEST(test_composite_index);
+    TEST(test_index_same_results);
+    TEST(test_unique_is_constraint_error);
+    TEST(test_unique_index_on_existing_data);
+    TEST(test_unique_survives_reload);
+    TEST(test_manual_unique_violation_detected_on_reload);
+    TEST(test_index_on_nested_field);
+    TEST(test_export_includes_meta);
+    TEST(test_import_merge_keeps_local);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();

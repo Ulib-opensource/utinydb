@@ -24,6 +24,14 @@ require __DIR__ . '/test_aggregation.php';
 require __DIR__ . '/test_persistence.php';
 require __DIR__ . '/test_format.php';
 require __DIR__ . '/test_csv.php';
+require __DIR__ . '/test_agg.php';
+require __DIR__ . '/test_nested.php';
+require __DIR__ . '/test_ops.php';
+require __DIR__ . '/test_jsonl.php';
+require __DIR__ . '/test_hooks.php';
+require __DIR__ . '/test_cache.php';
+require __DIR__ . '/test_schema.php';
+require __DIR__ . '/test_index.php';
 
 echo "UTinyDB (PHP) — Full Test Suite\n";
 echo "========================================\n";
@@ -116,5 +124,93 @@ run_test('test_csv_fixture_bom_semicolon', 'test_csv_fixture_bom_semicolon');
 run_test('test_csv_fixture_injection_rfc4180', 'test_csv_fixture_injection_rfc4180');
 run_test('test_csv_write_matches_reader', 'test_csv_write_matches_reader');
 
-$failures = summary();
+$failures = 
+section('Aggregates & aliases');
+run_test('test_upsert', 'test_agg_upsert');
+run_test('test_distinct', 'test_agg_distinct');
+run_test('test_group_by', 'test_agg_group_by');
+run_test('test_aliases', 'test_agg_aliases');
+
+
+section('Nested values');
+run_test('test_nested_parse', 'test_nested_parse');
+run_test('test_nested_roundtrip', 'test_nested_roundtrip');
+run_test('test_nested_query', 'test_nested_query');
+run_test('test_nested_copy', 'test_nested_copy');
+run_test('test_nested_csv', 'test_nested_csv');
+
+
+section('Atomic ops');
+run_test('test_ops_increment_decrement', 'test_ops_increment_decrement');
+run_test('test_ops_set_unset', 'test_ops_set_unset');
+run_test('test_ops_push_pull_add', 'test_ops_push_pull_add');
+run_test('test_ops_min_max_toggle', 'test_ops_min_max_toggle');
+run_test('test_ops_timestamp_rename_remove', 'test_ops_timestamp_rename_remove');
+run_test('test_ops_id_immutable', 'test_ops_id_immutable');
+run_test('test_ops_update_by_id', 'test_ops_update_by_id');
+
+section('JSONL + import');
+run_test('test_jsonl_roundtrip', 'test_jsonl_roundtrip');
+run_test('test_jsonl_modes', 'test_jsonl_modes');
+run_test('test_jsonl_errors', 'test_jsonl_errors');
+run_test('test_jsonl_preserve_id', 'test_jsonl_preserve_id');
+run_test('test_import_from', 'test_import_from');
+
+section('Hooks');
+run_test('test_hooks_before_insert', 'test_hooks_before_insert');
+run_test('test_hooks_after_insert', 'test_hooks_after_insert');
+run_test('test_hooks_before_update', 'test_hooks_before_update');
+run_test('test_hooks_reject_insert', 'test_hooks_reject_insert');
+run_test('test_hooks_reject_update', 'test_hooks_reject_update');
+run_test('test_hooks_replace_payload', 'test_hooks_replace_payload');
+run_test('test_hooks_delete', 'test_hooks_delete');
+run_test('test_hooks_ops', 'test_hooks_ops');
+run_test('test_hooks_order', 'test_hooks_order');
+run_test('test_hooks_by_id_paths', 'test_hooks_by_id_paths');
+
+section('Query cache');
+run_test('test_cache_hit', 'test_cache_hit');
+run_test('test_invalidation_cache', 'test_invalidation_cache');
+run_test('test_invalidation_scoped_cache', 'test_invalidation_scoped_cache');
+run_test('test_disable_enable_cache', 'test_disable_enable_cache');
+run_test('test_size_bound_cache', 'test_size_bound_cache');
+run_test('test_options_part_of_key_cache', 'test_options_part_of_key_cache');
+run_test('test_find_all_not_cached_cache', 'test_find_all_not_cached_cache');
+run_test('test_clear_and_drop_cache', 'test_clear_and_drop_cache');
+
+section('Schema + foreign keys');
+run_test('test_schema_required', 'test_schema_required');
+run_test('test_schema_type', 'test_schema_type');
+run_test('test_schema_bool_not_accepted_for_int', 'test_schema_bool_not_accepted_for_int');
+run_test('test_schema_int_accepted_for_float_field', 'test_schema_int_accepted_for_float_field');
+run_test('test_schema_allowed_values', 'test_schema_allowed_values');
+run_test('test_schema_default_applied_on_insert', 'test_schema_default_applied_on_insert');
+run_test('test_schema_default_not_applied_on_update', 'test_schema_default_not_applied_on_update');
+run_test('test_schema_check_function', 'test_schema_check_function');
+run_test('test_schema_validation_on_update', 'test_schema_validation_on_update');
+run_test('test_schema_failed_update_leaves_doc_intact', 'test_schema_failed_update_leaves_doc_intact');
+run_test('test_schema_is_session_level', 'test_schema_is_session_level');
+run_test('test_schema_bad_default_rejected', 'test_schema_bad_default_rejected');
+run_test('test_schema_fk_ok', 'test_schema_fk_ok');
+run_test('test_schema_fk_missing_ref', 'test_schema_fk_missing_ref');
+run_test('test_schema_fk_none_allowed', 'test_schema_fk_none_allowed');
+run_test('test_schema_fk_default_refs_id', 'test_schema_fk_default_refs_id');
+run_test('test_schema_fk_validated_on_update', 'test_schema_fk_validated_on_update');
+
+section('Indexes');
+run_test('test_create_index', 'test_create_index');
+run_test('test_index_find', 'test_index_find');
+run_test('test_unique_index', 'test_unique_index');
+run_test('test_drop_index', 'test_drop_index');
+run_test('test_composite_index', 'test_composite_index');
+run_test('test_index_same_results', 'test_index_same_results');
+run_test('test_unique_is_constraint_error', 'test_unique_is_constraint_error');
+run_test('test_unique_index_on_existing_data', 'test_unique_index_on_existing_data');
+run_test('test_unique_survives_reload', 'test_unique_survives_reload');
+run_test('test_manual_unique_violation_detected_on_reload', 'test_manual_unique_violation_detected_on_reload');
+run_test('test_index_on_nested_field', 'test_index_on_nested_field');
+run_test('test_export_includes_meta', 'test_export_includes_meta');
+run_test('test_import_merge_keeps_local', 'test_import_merge_keeps_local');
+
+summary();
 exit($failures === 0 ? 0 : 1);

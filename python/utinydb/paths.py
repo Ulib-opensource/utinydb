@@ -1,7 +1,7 @@
 """Dot-path helpers for nested documents.
 
 A "path" is a dotted string such as ``"address.city"`` or ``"tags.0"``.
-These helpers are used by projection, updates, operations and SQL UPDATE
+These helpers are used by projection, updates and operations
 so nested documents behave consistently everywhere.
 """
 

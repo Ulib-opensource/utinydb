@@ -1,11 +1,10 @@
-"""UTinyDB — Universal TinyDB with SQL support."""
+"""UTinyDB — Universal TinyDB."""
 
 from .database import UTinyDB, DEFAULT_TABLE
 from .errors import (
     ConstraintError,
     QueryError,
     SerializationError,
-    SQLError,
     StorageError,
     TransactionError,
     UniqueError,
@@ -23,7 +22,7 @@ from . import operations as ops
 from .storage import JSONStorage, MemoryStorage, Storage, StorageBase
 
 __all__ = [
-    'UTinyDB', 'UTinyDBError', 'QueryError', 'SQLError', 'TransactionError',
+    'UTinyDB', 'UTinyDBError', 'QueryError', 'TransactionError',
     'ConstraintError', 'UniqueError', 'StorageError', 'SerializationError',
     'Query', 'where', 'ops',
     'JSONStorage', 'MemoryStorage', 'Storage', 'StorageBase',
