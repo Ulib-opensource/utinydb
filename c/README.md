@@ -31,6 +31,7 @@ ownership and guarantees.
    - [Documents](#documents-udoc) · [CRUD & results](#crud--results) · [Aggregations](#aggregations)
    - [Indexes](#indexes) · [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
    - [Query cache](#query-cache) · [Atomic operations](#atomic-operations-ops)
+   - [Transactions](#transactions) · [Migrations](#migrations) · [Storage & codecs](#storage--codecs)
 3. [Ownership table](#ownership-table) · [Complexity](#complexity)
 4. [File format](#file-format) · [`_id` policy](#id-policy) · [Concurrency](#concurrency)
 5. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Build & integration](#build--integration)
@@ -426,6 +427,67 @@ Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
 `add_to_set`, `min`, `max`, `toggle`, `current_timestamp`,
 `rename_field`, `remove_field` (13, one per language).
 
+### Transactions
+
+Snapshot semantics (python `db.transaction()`): every `utinydb_begin`
+shadows the live collections with a copy; `utinydb_tx_commit` swaps the
+shadow in (single atomic save + cache invalidation), `utinydb_tx_rollback`
+drops it. A failed save rolls back automatically and returns
+`UTINYDB_ERR_TRANSACTION`.
+
+```c
+utinydb_begin(db);
+UCollection *users = utinydb_collection(db, "users");   /* shadowed */
+/* ... mutations ... */
+if (utinydb_tx_commit(db) != 0) { /* rolled back + last_error set */ }
+```
+
+* Nested begins are a **no-op join** (`utinydb_tx_is_nested`); only the
+  outermost commit/rollback acts.
+* Double finish → `UTINYDB_ERR_TRANSACTION` (`utinydb_tx_active` to check).
+* `utinydb_close()` on an unfinished outermost transaction **rolls back**.
+* `utinydb_tx_collection(db, name)` returns the transactional view.
+* Thread-safe builds: the shadow swap rebinds `col->db` (UAF-free).
+
+### Migrations
+
+The live file-format version is `utinydb_format_version(db)` (writer
+emits it, parser validates it, legacy files = 1). Registered migrations
+walk `current → target` (one-shot) or the full chain:
+
+```c
+static int add_flag(UTinyDB *db, void *user) { /* mutate live db */ return 0; }
+utinydb_register_migration(1, 2, add_flag, NULL);   /* process-global */
+utinydb_migrate(db, 2, add_flag, NULL);             /* one-shot */
+```
+
+* Errors: downwards / missing link / bad step → `UTINYDB_ERR_VERSION`
+  (python `UTinyDBError` messages preserved).
+* `utinydb_clear_migrations()`; max supported version =
+  `max(FORMAT_VERSION, registry to)` (python V2DB analogue — a fresh
+  process without the registry rejects newer files).
+* `UTinyDBOptions.auto_migrate` walks the chain at open; a bad step
+  **fails the open** (NULL) — python `auto_migrate=True`.
+
+### Storage & codecs
+
+* **File lock** — `UTinyDBOptions.file_lock`: exclusive non-blocking
+  `<path>.lock` held from open to close (python `file_lock=True`);
+  a second opener returns NULL with `UTINYDB_ERR_STORAGE`.
+* **Observability** — `utinydb_size()` (backing-file bytes) and
+  `utinydb_changed_externally()` (freshness stamp: mtime ns + size,
+  refreshed on load/save/reload) — python `size()` / `changed_externally()`.
+* **Codecs** — `UTinyDBOptions.codec` + `passphrase`: `UTINYDB_CODEC_GZIP`
+  (`UTDBZ1:` + base64(gzip)) or `UTINYDB_CODEC_ENCRYPT` (`UTDBE1:` +
+  base64(nonce16 ∥ SHA-256-keystream XOR)) — byte-compatible with python
+  `CompressionMiddleware` / `EncryptionMiddleware`. Plain files load with
+  a codec configured (prefix passthrough); codecs are file-only.
+* **Pluggable storage** — `UTinyDBStorage` vtable (`load`/`save`/`stamp`/
+  `destroy`) + `utinydb_open_storage()`; built-ins
+  `utinydb_storage_file()` (atomic writes, python `JSONStorage`) and
+  `utinydb_storage_caching()` (write-through read cache, python
+  `CachingMiddleware`) with `utinydb_storage_cache_invalidate()`.
+
 ## Ownership table
 
 | Function | Returns | Owner | Free with |
@@ -524,6 +586,10 @@ saves, batches. Notes:
   mirrors `doc->_id`; `dirty == 0` right after open/save/reload.
 
 ## Build & integration
+
+> The gzip codec links **zlib** (`-lz`, auto-detected by the
+> Makefile — override with `make ZLIB_LIBS=...`). Encryption and
+> everything else are dependency-free.
 
 | Target | Purpose |
 |---|---|
@@ -624,7 +690,7 @@ int rc = utinydb_import_from(db, "backup.json",
 | Item | Decision |
 |---|---|
 | Field indexes (TDL 171–179) | **Done (F6)**: single/composite/unique indexes, persisted in `_meta.indexes`, rebuilt at open, `ucol_find` acceleration — see [Indexes](#indexes). |
-| Real transactions (TDL 182–187) | **Not in v1**: batch mode instead (pause/resume auto-save); rollback would need a snapshot/WAL — "pour v1, documenter no transactions". Atomic *file* writes already prevent torn files. |
+| Real transactions (TDL 182–187) | **Done (F7)**: snapshot transactions (`utinydb_begin` / `utinydb_tx_commit` / `utinydb_tx_rollback`, nested joins, auto-rollback on close, save-failure rollback) — see [Transactions](#transactions). Batch mode kept for deferring auto-save. |
 | Meson build (TDL 282) | Skipped: the U* ecosystem uses Make (+ CMake here); "seulement si ton écosystème l'utilise". |
 | Valgrind (TDL 201/311) | Target exists (`make test-valgrind`); valgrind is not installed in this sandbox — ASan+UBSan cover the same ground. |
 | macOS / Windows CI (TDL 265–267) | Not runnable here; code paths documented above. |
@@ -645,6 +711,13 @@ int rc = utinydb_import_from(db, "backup.json",
   open), CSV/JSONL, hooks, query-cache, schema/FK support, 173 tests
   (incl. ASan, threaded, fuzz, fixtures, invariants), benchmarks,
   pkg-config/CMake/shared/install.
+* **F7** — transactions (snapshot shadow, commit/rollback, nested join,
+  auto-rollback on close, save-failure rollback), migrations (live
+  `format_version`, one-shot/chain migrate, process-global registry,
+  `auto_migrate` walk), storage (`file_lock`, `size`,
+  `changed_externally`, gzip/encryption codecs byte-compatible with
+  python, pluggable `UTinyDBStorage` + file/caching backends),
+  204 tests (incl. ASan).
 
 ## Specs
 

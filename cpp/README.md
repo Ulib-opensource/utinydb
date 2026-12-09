@@ -27,6 +27,7 @@ ownership rules and per-feature guides.
    - [Aggregations](#aggregations) · [Indexes](#indexes)
    - [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
    - [Query cache](#query-cache) · [Atomic operations](#atomic-operations)
+   - [Transactions](#transactions) · [Migrations](#migrations) · [Storage & codecs](#storage--codecs)
 3. [File format & `_id` policy](#file-format--id-policy) · [Concurrency](#concurrency)
 4. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Build](#build) · [Benchmarks](#benchmarks)
 5. [Limits](#limits--what-this-is-not-for) · [Architecture](#architecture) · [Licence](#licence)
@@ -399,6 +400,65 @@ Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
 `addToSet`, `min`, `max`, `toggle`, `currentTimestamp`, `removeField`,
 `renameField` (13, one per language).
 
+### Transactions
+
+Snapshot semantics (python `db.transaction()`): `db->begin()` shadows the
+live collections, `transaction<F>(fn)` runs a block under that shadow and
+commits on success / rolls back on throw, `in_transaction()` reports the
+state. A failed save rolls back automatically and throws
+`TransactionError`.
+
+```cpp
+db->begin();
+Collection &users = db->collection("users");   // shadowed
+/* ... mutations ... */
+db->transaction([&](Database &tx) { /* nested = no-op join */ });
+// commit / rollback of the outermost only
+```
+
+* Nested begins are a **no-op join**; double finish throws
+  `TransactionError("transaction already finished")`.
+* Destroying the handle with an unfinished outermost transaction
+  **rolls back** automatically.
+* Thread-safe builds: the shadow swap rebinds `db_` (UAF-free).
+
+### Migrations
+
+The live file-format version is `db->version()` (writer emits it, parser
+validates it, legacy files = 1). Registered migrations are process-global:
+
+```cpp
+Database::register_migration(1, 2, [](Database &d) { /* ... */ });
+int v = db->migrate(2);          // one-shot (fn runs once)
+int v2 = db->migrate(3);         // chain walk when fn == nullptr
+```
+
+* Errors: downwards / missing link / bad step throw `MigrationError`
+  (python messages preserved).
+* `Database::clear_migrations()`; `Database::max_supported_version()` =
+  `max(FORMAT_VERSION, registry to)` (python V2DB analogue).
+* `OpenOptions::auto_migrate` walks the chain at open; a bad step makes
+  the open return `nullptr` — python `auto_migrate=True`.
+
+### Storage & codecs
+
+* **File lock** — `OpenOptions::file_lock`: exclusive non-blocking
+  `<path>.lock` held until the handle dies (python `file_lock=True`);
+  a second opener throws `StorageError`.
+* **Observability** — `db->size()` (backing-file bytes) and
+  `db->changed_externally()` (freshness stamp refreshed on load/save/
+  reload) — python `size()` / `changed_externally()`.
+* **Codecs** — `OpenOptions::codec` + `passphrase`: `Codec::Gzip`
+  (`UTDBZ1:` + base64(gzip)) or `Codec::Encrypt` (`UTDBE1:` +
+  base64(nonce16 ∥ SHA-256-keystream XOR)) — byte-compatible with
+  python. Plain files load with a codec configured; codecs are
+  file-only (rejected with a custom storage).
+* **Pluggable storage** — abstract `Storage` (`load`/`save`/`stamp`),
+  `Database::open(shared_ptr<Storage>, opts)`; built-ins `FileStorage`
+  (atomic writes = python `JSONStorage`) and `CachingStorage`
+  (write-through cache = python `CachingMiddleware`) with
+  `invalidate()`.
+
 ## File format & `_id` policy
 
 See [`python/README.md`](../python/README.md) — the format is identical
@@ -422,6 +482,10 @@ serialize access yourself (saves are atomic: a reader sees the old or the
 new file, never a torn one).
 
 ## Build
+
+> The gzip codec links **zlib** (`-lz`, auto-detected by the
+> Makefile — override with `make ZLIB_LIBS=...`). Encryption and
+> everything else are dependency-free.
 
 ```bash
 make test           # Build + run tests (139 tests)
@@ -459,10 +523,10 @@ mileage will vary:
   bigger use SQLite/DuckDB.
 - **Not multi-process**: several processes on the same file means
   last-writer-wins races. One process, one `Database`.
-- **Not ACID**: atomic saves protect against *torn files* (crash mid-write),
-  but there are no transactions spanning several operations — use
-  `begin_batch()`/`end_batch()` for "one write or none at the file level",
-  not for partial rollback of in-memory state.
+- **Not ACID (durable)**: atomic saves protect against *torn files*
+  (crash mid-write) and F7 snapshot transactions give single-process
+  commit/rollback (see [Transactions](#transactions)), but there is no
+  WAL/replication — not a system of record.
 - **Single-threaded**: no internal locks (see Concurrency).
 - **Intended for**: configuration stores, small tools, caches, prototypes,
   embedded/edge scripts — not a system of record.

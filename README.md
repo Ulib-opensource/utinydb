@@ -12,12 +12,12 @@ langage (docstrings Google/PEP 257, Doxygen, Javadoc, PHPDoc) :
 | Langage | Dossier | Standard | Dépendances | Tests | Documentation |
 |---|---|---|---|---|---|
 | **Python** | [`python/`](python/) | Python ≥ 3.10 | aucune | 288 | [python/README.md](python/README.md) |
-| **C** | [`c/`](c/) | C11 | [UList](https://github.com/Ulib-opensource/ulist), [UIO](https://github.com/Ulib-opensource/uio), [uprintf](https://github.com/Ulib-opensource/uprintf) | 173 | [c/README.md](c/README.md) |
-| **C++** | [`cpp/`](cpp/) | C++17 | [Prism](https://github.com/Ulib-opensource/prism) (header-only) | 139 | [cpp/README.md](cpp/README.md) |
-| **Java** | [`java/`](java/) | Java 17 | aucune (JRE ; `javac` ou ECJ embarqué) | 129 | [java/README.md](java/README.md) |
-| **PHP** | [`php/`](php/) | PHP ≥ 8.1 | aucune (pas de Composer) | 129 | [php/README.md](php/README.md) |
+| **C** | [`c/`](c/) | C11 | [UList](https://github.com/Ulib-opensource/ulist), [UIO](https://github.com/Ulib-opensource/uio), [uprintf](https://github.com/Ulib-opensource/uprintf), [zlib](https://zlib.net) | 204 | [c/README.md](c/README.md) |
+| **C++** | [`cpp/`](cpp/) | C++17 | [Prism](https://github.com/Ulib-opensource/prism) (header-only), [zlib](https://zlib.net) | 170 | [cpp/README.md](cpp/README.md) |
+| **Java** | [`java/`](java/) | Java 17 | aucune (JRE ; `javac` ou ECJ embarqué) | 173 | [java/README.md](java/README.md) |
+| **PHP** | [`php/`](php/) | PHP ≥ 8.1 | aucune (pas de Composer) | 174 | [php/README.md](php/README.md) |
 
-**858 tests** au total : `make test` à la racine lance les cinq suites.
+**1009 tests** au total : `make test` à la racine lance les cinq suites.
 
 ```
 utinydb/
@@ -33,17 +33,17 @@ utinydb/
 
 ```bash
 make deps      # clone ulist/uio/uprintf/prism à côté du dépôt
-make test      # les cinq suites (858 tests)
+make test      # les cinq suites (1009 tests)
 ```
 
 Par langage :
 
 ```bash
 cd python && pip install -e . && pytest tests/ -q   # 288 tests
-cd c     && make test && make demo                  # 173 tests
-cd cpp   && make test && make demo                  # 139 tests
-cd java  && make test && make demo                  # 129 tests
-cd php   && make test && make demo                  # 129 tests
+cd c     && make test && make demo                  # 204 tests
+cd cpp   && make test && make demo                  # 170 tests
+cd java  && make test && make demo                  # 173 tests
+cd php   && make test && make demo                  # 174 tests
 ```
 
 ```python
@@ -78,10 +78,10 @@ users.find(where('age') >= 18, order_by='-age')                # fluent
 | Cache de requêtes LRU (opt-in) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Schéma (type, required, default, in, check) + FK légère | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **Index de champs (dont unique)**, persistés | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Transactions (snapshots + commit atomique) | ✓ | — | — | — | — |
-| Migrations de format (`@migration`, `auto_migrate`) | ✓ | — | — | — | — |
-| Stockages interchangeable + middlewares (gzip, chiffrement, cache) | ✓ | — | — | — | — |
-| Verrou inter-processus (`file_lock`) | ✓ | — | — | — | — |
+| Transactions (snapshots + commit atomique) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Migrations de format (`@migration`, `auto_migrate`) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Stockages interchangeable + middlewares (gzip, chiffrement, cache) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Verrou inter-processus (`file_lock`) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Batch (différer l'auto-save) | ✓* | ✓ | ✓ | ✓ | ✓ |
 | Concurrence | threads + `file_lock` optionnel | single-thread † | single-thread | single-thread | single-thread |
 

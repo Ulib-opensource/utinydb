@@ -28,6 +28,7 @@ error policy, ownership rules and per-feature guides.
    - [Collections](#collections) · [Documents](#documents-doc) · [CRUD](#crud)
    - [Schema + foreign keys](#schema--foreign-keys) · [Hooks](#hooks-beforeafter)
    - [Query cache](#query-cache) · [Indexes](#indexes) · [Atomic operations](#atomic-operations)
+   - [Transactions](#transactions) · [Migrations](#migrations) · [Storage & codecs](#storage--codecs)
 3. [File format & `_id` policy](#file-format--id-policy) · [Concurrency](#concurrency)
 4. [CSV](#csv-rfc-4180) · [JSONL](#json-lines-jsonl) · [Benchmarks](#benchmarks)
 5. [Limits](#limits--what-this-is-not-for) · [Licence](#licence)
@@ -379,6 +380,62 @@ Available: `set`, `unset`, `increment`, `decrement`, `push`, `pull`,
 `addToSet`, `min`, `max`, `toggle`, `currentTimestamp`, `removeField`,
 `renameField` (13, one per language).
 
+### Transactions
+
+Snapshot semantics (python `db.transaction()`): `$db->begin()` shadows
+the live collections, `$db->transaction(function ($tx) { ... })` runs a
+block under that shadow and commits on success / rolls back on an
+exception, `$db->inTransaction()` reports the state. A failed save rolls
+back automatically and throws `TransactionError`.
+
+```php
+$db->begin();
+$users = $db->collection('users');   // shadowed
+/* ... mutations ... */
+$db->transaction(function ($tx) { /* nested = no-op join */ });
+```
+
+* Nested begins are a **no-op join**; double finish throws
+  `TransactionError('transaction already finished')`.
+* `close()` with an unfinished outermost transaction **rolls back**.
+
+### Migrations
+
+The live file-format version is `$db->version` (writer emits it, parser
+validates it, legacy files = 1). The registry is process-global:
+
+```php
+Database::registerMigration(1, 2, function (Database $d) { /* ... */ });
+$v  = $db->migrate(2, function (Database $d) { ... });  // one-shot
+$v2 = $db->migrate(3);                                  // chain walk
+```
+
+* Errors: downwards / missing link / bad step throw `MigrationError`
+  (python messages preserved).
+* `Database::clearMigrations()`; `Database::maxSupportedVersion()` =
+  `max(FORMAT_VERSION, registry to)` (python V2DB analogue).
+* `OpenOptions::autoMigrate` walks the chain at open; a bad step makes
+  the open return `null` — python `auto_migrate=True`.
+
+### Storage & codecs
+
+* **File lock** — `OpenOptions::fileLock`: exclusive non-blocking
+  `<path>.lock` held until close (python `file_lock=True`); a second
+  opener throws `StorageError`.
+* **Observability** — `$db->size()` (backing-file bytes) and
+  `$db->changedExternally()` (freshness stamp refreshed on load/save/
+  reload) — python `size()` / `changed_externally()`.
+* **Codecs** — `OpenOptions::codec` + `passphrase`: `Codec::Gzip`
+  (`UTDBZ1:` + base64(gzip)) or `Codec::Encrypt` (`UTDBE1:` +
+  base64(nonce16 ∥ SHA-256-keystream XOR)) — byte-compatible with
+  python. Plain files load with a codec configured; codecs are
+  file-only (rejected with a custom storage).
+* **Pluggable storage** — `Storage` interface (`load`/`save`/`stamp`),
+  `Database::openStorage($storage, $opts)`; built-ins `FileStorage`
+  (atomic writes = python `JSONStorage`) and `CachingStorage`
+  (write-through cache = python `CachingMiddleware`) with
+  `invalidate()`.
+
 ## File format & `_id` policy
 
 Identical to the other implementations:
@@ -488,9 +545,9 @@ no native PHP binary), so native PHP will be significantly faster:
   thousands of documents) is the intended envelope.
 - **Not multi-process**: several processes on the same file means
   last-writer-wins races.
-- **Not ACID**: atomic saves protect against *torn files*, not against
-  partial rollback — `beginBatch()`/`endBatch()` gives "one write at
-  the file level", not transactions.
+- **Not ACID (durable)**: atomic saves protect against *torn files*;
+  F7 snapshot transactions give single-process commit/rollback (see
+  [Transactions](#transactions)), but there is no WAL/replication.
 - **Single-threaded**: no internal locks (see Concurrency).
 - **Intended for**: configuration stores, small tools, caches,
   prototypes, embedded/edge scripts — not a system of record.

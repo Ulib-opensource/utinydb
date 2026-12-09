@@ -267,7 +267,7 @@
   utinydb_rollback(db);
 
   183. Mais rollback demande snapshot ou journal.
-  184. Pour v1, documenter “no transactions”.
+  184. Pour v1, documenter “no transactions”.  — **résolu (F7)** : transactions livrées (voir note de livraison).
   185. Pour v2, envisager journal append-only.
   186. Ajouter journal .log seulement si nécessaire.
   187. Garder le scope petit.
@@ -531,3 +531,12 @@ V1.2.10 + page OWASP "CSV Injection" pour l'anti formule-injection.
 → **LIVRÉ 2026-12-07** : items 344-356 (spec `utdb-csv` v1) implémentés
   dans le build C — writer/reader RFC 4180, 5 options, inférence,
   anti-injection, import atomique + ids, fixtures partagées, README.
+
+→ **LIVRÉ 2026-12-07 (F7)** : transactions (snapshot shadow,
+  utinydb_begin/tx_commit/tx_rollback, join imbriqué, rollback auto au
+  close, rollback si save échoue — items 180-184 couverts), migrations
+  (version live, migrate one-shot/chaîne, registre global,
+  auto_migrate au open), storage (file_lock, size,
+  changed_externally), codecs gzip/chiffrement (wire compatible python)
+  + backends pluggables (UTinyDBStorage, file/caching). README
+  sections Transactions / Migrations / Storage & codecs ; 204 tests.
