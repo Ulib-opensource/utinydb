@@ -216,6 +216,13 @@ struct FindOptions {
  * Open options (item: backup, read-only, limits)
  * ============================================================ */
 
+/* Content codecs (python Compression/EncryptionMiddleware). */
+enum class Codec {
+    None    = 0,   /* store plain JSON */
+    Gzip    = 1,   /* UTDBZ1: + base64(gzip(json)) */
+    Encrypt = 2    /* UTDBE1: + base64(nonce||xor) */
+};
+
 struct OpenOptions {
     bool      pretty = true;         /* indented JSON output */
     bool      auto_save = true;      /* save after each mutation */
@@ -230,6 +237,9 @@ struct OpenOptions {
                                       * (python file_lock=True); the
                                       * second opener throws
                                       * StorageError                   */
+    Codec     codec = Codec::None;   /* content codec for the file
+                                      * (python middlewares=[...])     */
+    std::string passphrase;          /* Encrypt codec requires it      */
     long long max_file_bytes = DEFAULT_MAX_FILE_BYTES;  /* load guard */
 };
 
@@ -284,6 +294,65 @@ public:
     explicit StorageError(const std::string &what)
         : std::runtime_error(what) {}
 };
+
+/* ============================================================ */
+/* Pluggable storage (python StorageBase / JSONStorage /         */
+/* CachingMiddleware)                                            */
+/* ============================================================ */
+/* A storage backend exchanges the serialized JSON *text* with the
+ * database: load() returns nullopt when there is no data yet. */
+class Storage {
+public:
+    virtual ~Storage() = default;
+    virtual std::optional<std::string> load() = 0;
+    virtual bool save(const std::string &json) = 0;
+    /* Opaque freshness stamp for the caching wrapper (-1 = never
+     * fresh). */
+    virtual long long stamp() const { return -1; }
+};
+
+/* File backend with atomic writes (python JSONStorage). Codec-free:
+ * codecs are configured through OpenOptions on the plain-path open
+ * flow. */
+class FileStorage : public Storage {
+public:
+    FileStorage(std::string path, bool backup = false);
+    std::optional<std::string> load() override;
+    bool save(const std::string &json) override;
+    long long stamp() const override;
+
+private:
+    std::string path_;
+    bool backup_;
+};
+
+/* Read cache around an inner backend (python CachingMiddleware);
+ * the wrapper does NOT own `inner`. A null inner is unbound — load()
+ * then reports failure (python "not bound to a storage"). */
+class CachingStorage : public Storage {
+public:
+    explicit CachingStorage(std::shared_ptr<Storage> inner);
+    std::optional<std::string> load() override;
+    bool save(const std::string &json) override;
+    long long stamp() const override;
+    /* Drop the cached copy (python CachingMiddleware.invalidate()). */
+    void invalidate();
+
+private:
+    std::shared_ptr<Storage> inner_;
+    std::optional<std::string> cache_;
+    bool has_ = false;
+    long long cached_stamp_ = 0;
+};
+
+namespace detail {
+std::optional<std::string> codecEncode(const std::string &content,
+                                       Codec codec,
+                                       const std::string &passphrase);
+std::optional<std::string> codecDecode(const std::string &content,
+                                       Codec codec,
+                                       const std::string &passphrase);
+}  /* namespace detail */
 
 /* Migration refused: downwards, missing link, bad step, or a
  * callback that failed (python UTinyDBError with the same
@@ -712,6 +781,13 @@ public:
      * open(): nullptr only when the PATH is unusable; invalid content
      * loads as an empty database (see header error policy). */
     static std::unique_ptr<Database> open(const std::string& path);
+
+    /* Open on a custom storage backend instead of a file (python
+     * UTinyDB(storage=backend)). Codecs are file-only: opts.codec
+     * != None is rejected (python codec_requires_json_storage). */
+    static std::unique_ptr<Database> open(
+        std::shared_ptr<Storage> storage,
+        const OpenOptions& opts = OpenOptions{});
     static std::unique_ptr<Database> open(const std::string& path,
                                           bool pretty, bool auto_save);
     static std::unique_ptr<Database> open(const std::string& path,
@@ -865,6 +941,9 @@ private:
     int                                      tx_depth_ = 0;
     Transaction                             *active_tx_ = nullptr;
     int                                      version_ = FORMAT_VERSION;
+    Codec                                    codec_ = Codec::None;
+    std::string                              passphrase_;
+    std::shared_ptr<Storage>                 storage_;
     int                                      lock_fd_ = -1;   /* <path>.lock */
     bool                                     stamp_valid_ = false;
     long long                                stamp_mtime_ns_ = 0;

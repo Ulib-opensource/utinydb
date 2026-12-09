@@ -1178,7 +1178,7 @@ void Collection::auto_save()
     if (!db_) return;
     db_->dirty_ = true;
     if (db_->auto_save_enabled() && db_->batch_depth_ == 0 &&
-        !db_->read_only_ && !db_->path_.empty())
+        !db_->read_only_ && (!db_->path_.empty() || db_->storage_))
         db_->save();
 }
 
@@ -1301,6 +1301,82 @@ static bool write_atomic(const std::string& path, const std::string& content,
     return ok;
 }
 
+/* ---------- FileStorage (python JSONStorage) ---------- */
+
+FileStorage::FileStorage(std::string path, bool backup)
+    : path_(std::move(path)), backup_(backup) {}
+
+std::optional<std::string> FileStorage::load()
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path_.empty() || !fs::exists(path_, ec)) return std::nullopt;
+    std::ifstream in(path_);
+    if (!in) return std::nullopt;
+    std::string text((std::istreambuf_iterator<char>(in)),
+                      std::istreambuf_iterator<char>());
+    if (text.empty()) return std::nullopt;
+    return text;
+}
+
+bool FileStorage::save(const std::string &json)
+{
+    if (path_.empty()) return false;
+    return write_atomic(path_, json, backup_);
+}
+
+long long FileStorage::stamp() const
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path_.empty() || !fs::exists(path_, ec)) return 0;
+    auto ftime = fs::last_write_time(path_, ec);
+    if (ec) return 0;
+    long long sz = static_cast<long long>(fs::file_size(path_, ec));
+    long long ns = static_cast<long long>(ftime.time_since_epoch().count());
+    return ns ^ (sz << 24);
+}
+
+/* ---------- CachingStorage (python CachingMiddleware) ---------- */
+
+CachingStorage::CachingStorage(std::shared_ptr<Storage> inner)
+    : inner_(std::move(inner)) {}
+
+std::optional<std::string> CachingStorage::load()
+{
+    if (!inner_) return std::nullopt;   /* unbound (python error) */
+    long long st = inner_->stamp();
+    if (has_ && st == cached_stamp_) return cache_;
+    auto data = inner_->load();
+    cache_ = data;                      /* nullopt = no data */
+    has_ = true;
+    cached_stamp_ = inner_->stamp();
+    return cache_;
+}
+
+bool CachingStorage::save(const std::string &json)
+{
+    if (!inner_) return false;          /* unbound (python error) */
+    if (!inner_->save(json)) return false;
+    cache_ = json;
+    has_ = true;
+    cached_stamp_ = inner_->stamp();
+    return true;
+}
+
+long long CachingStorage::stamp() const
+{
+    if (!inner_) return -1;
+    return inner_->stamp();
+}
+
+void CachingStorage::invalidate()
+{
+    cache_.reset();
+    has_ = false;
+    cached_stamp_ = 0;
+}
+
 Database::~Database()
 {
     /* Flush pending changes on destruction whatever the auto_save
@@ -1308,7 +1384,7 @@ Database::~Database()
      * flush). Read-only and clean dbs are skipped. Failure here is
      * silent by design (dtor must not throw); observe with
      * save()/last_save_ok() in normal flow. */
-    if (!path_.empty() && dirty_ && !read_only_)
+    if ((!path_.empty() || storage_) && dirty_ && !read_only_)
         save();
 #ifndef _WIN32
     if (lock_fd_ >= 0) {
@@ -1404,8 +1480,12 @@ const MigStep *find_migration(int from_v)
 std::unique_ptr<Database> Database::open(const std::string& path,
                                          const OpenOptions& opts)
 {
+    if (opts.codec == Codec::Encrypt && opts.passphrase.empty())
+        return nullptr;   /* EncryptionMiddleware requires a passphrase */
     auto db = std::unique_ptr<Database>(new Database());
     db->path_ = path;
+    db->codec_ = opts.codec;
+    db->passphrase_ = opts.passphrase;
     db->pretty_ = opts.pretty;
     db->auto_save_ = opts.auto_save;
     db->backup_ = opts.backup;
@@ -1435,6 +1515,43 @@ std::unique_ptr<Database> Database::open(const std::string& path,
         /* Walk the registered chain as far as it goes (python
          * auto_migrate=True with FORMAT_VERSION = chain end; no
          * registrations = no-op). A bad step fails the open. */
+        try {
+            for (;;) {
+                const MigStep *st = find_migration(db->version_);
+                if (!st) break;
+                if (st->to_v <= db->version_) {
+                    throw MigrationError("bad migration step");
+                }
+                db->migrate(st->to_v);
+            }
+        } catch (const std::exception &) {
+            return nullptr;              /* open fails (python) */
+        }
+    }
+    return db;
+}
+
+std::unique_ptr<Database> Database::open(std::shared_ptr<Storage> storage,
+                                         const OpenOptions& opts)
+{
+    if (!storage) return nullptr;
+    if (opts.codec != Codec::None)
+        return nullptr;   /* codecs are file-only (python codec_requires_
+                           * json_storage) */
+    auto db = std::unique_ptr<Database>(new Database());
+    db->storage_ = std::move(storage);
+    db->pretty_ = opts.pretty;
+    db->auto_save_ = opts.auto_save;
+    db->backup_ = opts.backup;
+    db->read_only_ = opts.read_only;
+    db->max_file_bytes_ = opts.max_file_bytes > 0
+        ? opts.max_file_bytes : DEFAULT_MAX_FILE_BYTES;
+    LoadResult r = db->load_from_file();
+    if (r == LoadResult::Unusable) return nullptr;
+    db->dirty_ = false;
+    if (opts.auto_migrate) {
+        /* same chain walk as the path-based open (python
+         * auto_migrate=True) */
         try {
             for (;;) {
                 const MigStep *st = find_migration(db->version_);
@@ -1583,7 +1700,7 @@ int Database::migrate(int target, MigrateFn fn)
 
 bool Database::save()
 {
-    if (path_.empty()) {
+    if (path_.empty() && !storage_) {
         /* in-memory: nothing to persist — not an error */
         dirty_ = false;
         last_save_ok_ = true;
@@ -1594,7 +1711,21 @@ bool Database::save()
         return false;
     }
     std::string json = detail_json_write(*this, pretty_);
-    bool ok = write_atomic(path_, json, backup_);
+    bool ok;
+    if (storage_) {
+        /* custom backend receives the raw JSON text (codecs are
+         * file-only — python codec_requires_json_storage) */
+        ok = storage_->save(json);
+    } else if (codec_ != Codec::None) {
+        auto enc = detail::codecEncode(json, codec_, passphrase_);
+        if (!enc) {
+            last_save_ok_ = false;
+            return false;
+        }
+        ok = write_atomic(path_, *enc, backup_);
+    } else {
+        ok = write_atomic(path_, json, backup_);
+    }
     if (ok) {
         dirty_ = false;
         stamp_refresh();
@@ -1605,7 +1736,7 @@ bool Database::save()
 
 bool Database::reload()
 {
-    if (path_.empty()) {
+    if (path_.empty() && !storage_) {
         dirty_ = false;
         return true;
     }
@@ -1657,13 +1788,24 @@ bool Database::end_batch()
 {
     if (batch_depth_ > 0) batch_depth_--;
     if (batch_depth_ == 0 && dirty_ && auto_save_ && !read_only_ &&
-        !path_.empty())
+        (!path_.empty() || storage_))
         return save();
     return true;
 }
 
 Database::LoadResult Database::load_from_file()
 {
+    if (storage_) {
+        auto text = storage_->load();
+        if (!text || text->empty()) return LoadResult::Ok;  /* no data */
+        bool parsed = false;
+        try {
+            parsed = detail_json_parse(*this, *text);
+        } catch (...) {
+            parsed = false;
+        }
+        return parsed ? LoadResult::Ok : LoadResult::InvalidContent;
+    }
     if (path_.empty()) return LoadResult::Ok;
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -1685,6 +1827,11 @@ Database::LoadResult Database::load_from_file()
     std::string json((std::istreambuf_iterator<char>(in)),
                       std::istreambuf_iterator<char>());
     if (json.empty()) return LoadResult::Ok;
+    if (codec_ != Codec::None) {
+        auto dec = detail::codecDecode(json, codec_, passphrase_);
+        if (!dec) return LoadResult::InvalidContent;  /* decode failed */
+        json = *dec;
+    }
     bool parsed = false;
     try {
         parsed = detail_json_parse(*this, json);
@@ -1828,7 +1975,7 @@ bool Database::import_from(const std::string& path, ImportMode mode)
     }
     dirty_ = true;
     if (auto_save_enabled() && batch_depth_ == 0 &&
-        !read_only_ && !path_.empty())
+        !read_only_ && (!path_.empty() || storage_))
         save();
     return true;
 }
