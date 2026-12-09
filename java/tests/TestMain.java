@@ -182,6 +182,34 @@ public final class TestMain {
         UTest.run("testExportIncludesMeta", TestIndex::testExportIncludesMeta);
         UTest.run("testImportMergeKeepsLocal", TestIndex::testImportMergeKeepsLocal);
 
+        section("Transactions");
+        UTest.run("testNestedSharesOuterCommit", TestTx::testNestedSharesOuterCommit);
+        UTest.run("testNestedRollbackDiscardsEverything", TestTx::testNestedRollbackDiscardsEverything);
+        UTest.run("testNestedHandleWritesToOuter", TestTx::testNestedHandleWritesToOuter);
+        UTest.run("testCommitFailureRestoresState", TestTx::testCommitFailureRestoresState);
+        UTest.run("testDoubleCommitRejected", TestTx::testDoubleCommitRejected);
+        UTest.run("testCommitAfterRollbackRejected", TestTx::testCommitAfterRollbackRejected);
+        UTest.run("testCommitIsSaved", TestTx::testCommitIsSaved);
+        UTest.run("testRollbackKeepsFileUnchanged", TestTx::testRollbackKeepsFileUnchanged);
+
+        section("Migrations");
+        UTest.run("testVersionProperty", TestMigrate::testVersionProperty);
+        UTest.run("testOneShot", TestMigrate::testOneShot);
+        UTest.run("testRegisteredChain", TestMigrate::testRegisteredChain);
+        UTest.run("testDownwardsRejected", TestMigrate::testDownwardsRejected);
+        UTest.run("testMissingLink", TestMigrate::testMissingLink);
+        UTest.run("testAutoOnOpen", TestMigrate::testAutoOnOpen);
+        UTest.run("testPersistsVersion", TestMigrate::testPersistsVersion);
+
+        /* Storage observability + file lock */
+        UTest.run("test_st_memory_size", TestStorage::stMemorySize);
+        UTest.run("test_st_json_pretty_off", TestStorage::stJsonPrettyOff);
+        UTest.run("test_st_file_lock_exclusive", TestStorage::stFileLockExclusive);
+        UTest.run("test_st_no_lock_by_default", TestStorage::stNoLockByDefault);
+        UTest.run("test_st_lock_released_on_close", TestStorage::stLockReleasedOnClose);
+        UTest.run("test_st_external_false_after_save", TestStorage::stExternalFalseAfterSave);
+        UTest.run("test_st_external_detects_and_reload", TestStorage::stExternalDetectsAndReload);
+
         int failures = UTest.summary();
         System.exit(failures == 0 ? 0 : 1);
     }

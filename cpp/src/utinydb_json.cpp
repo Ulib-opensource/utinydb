@@ -401,16 +401,18 @@ static bool jp_parse_meta_indexes(JParser& p,
     return jp_expect(p, '}');
 }
 
-/* Parse the _meta object: validates "version" against FORMAT_VERSION.
+/* Parse the _meta object: captures "version" (validated by the
+ * caller against Database::max_supported_version()).
  * Collects _meta.indexes entries into `idx_out`. */
-static bool jp_parse_meta(JParser& p, std::vector<RawMetaIdx>& idx_out)
+static bool jp_parse_meta(JParser& p, std::vector<RawMetaIdx>& idx_out,
+                          int64_t& version_out)
 {
     if (!jp_expect(p, '{')) return false;
     if (jp_peek(p) == '}') {
         p.pos++;
         return true;
     }
-    int64_t version = 1;
+    version_out = 1;
     for (;;) {
         std::string key;
         if (!jp_parse_string(p, key)) return false;
@@ -429,7 +431,7 @@ static bool jp_parse_meta(JParser& p, std::vector<RawMetaIdx>& idx_out)
                     any = true;
                 }
                 if (!any) return false;
-                version = neg ? -v : v;
+                version_out = neg ? -v : v;
             } else {
                 return false;
             }
@@ -444,7 +446,6 @@ static bool jp_parse_meta(JParser& p, std::vector<RawMetaIdx>& idx_out)
             break;
     }
     if (!jp_expect(p, '}')) return false;
-    if (version < 1 || version > FORMAT_VERSION) return false;
     return true;
 }
 
@@ -480,7 +481,13 @@ bool detail_json_parse(Database& db, const std::string& json)
         if (!jp_expect(p, ':')) return false;
 
         if (col_name == "_meta") {
-            if (!jp_parse_meta(p, raw_idx)) return false;
+            int64_t meta_version = 1;
+        if (!jp_parse_meta(p, raw_idx, meta_version))
+            return false;
+        if (meta_version < 1
+                || meta_version > Database::max_supported_version())
+            return false;
+        db.version_ = static_cast<int>(meta_version);
         } else {
             /* validate BEFORE db.collection() (which throws) so a bad
              * name fails the parse as a normal parse error (item:
@@ -646,7 +653,7 @@ std::string detail_json_write(const Database& db, bool pretty)
     buf += "\"_meta\": {";
     jb_nl(buf, pretty);
     jb_indent(buf, 2, pretty);
-    buf += "\"version\": " + std::to_string(FORMAT_VERSION) + ",";
+    buf += "\"version\": " + std::to_string(db.version()) + ",";
     jb_nl(buf, pretty);
     /* _meta.indexes — live registry (python DEFAULT_META shape) */
     jb_indent(buf, 2, pretty);

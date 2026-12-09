@@ -184,7 +184,11 @@ typedef enum {
     UTINYDB_ERR_MEMORY  = 6,  /* allocation failure (fatal: process exits) */
     UTINYDB_ERR_READONLY= 7,  /* database opened read-only, write refused */
     UTINYDB_ERR_CONSTRAINT= 8 /* immutable field / constraint violated */,
-    UTINYDB_ERR_HOOK      = 9  /* a before/after hook aborted the call */
+    UTINYDB_ERR_HOOK      = 9, /* a before/after hook aborted the call */
+    UTINYDB_ERR_TRANSACTION=10,/* transaction already finished / commit
+                                * failed and was rolled back          */
+    UTINYDB_ERR_STORAGE = 11   /* file lock held elsewhere / backing
+                                * store failure (python StorageError) */
 } UTinyDBErr;
 
 /* Human-readable text for an error code (never NULL) */
@@ -445,6 +449,14 @@ typedef struct {
     int         auto_save;        /* 1 = save after each mutation (default)*/
     int         backup_on_save;   /* 1 = keep path.bak of the previous file*/
     int         read_only;        /* 1 = never write to disk              */
+    int         auto_migrate;     /* 1 = apply registered migrations on
+                                   * open (chain walk; failure = open
+                                   * fails, python auto_migrate=True)    */
+    int         file_lock;        /* 1 = take an exclusive non-blocking
+                                   * <path>.lock at open, hold until
+                                   * close (python file_lock=True);
+                                   * second opener -> NULL +
+                                   * UTINYDB_ERR_STORAGE                 */
     long long   max_file_bytes;   /* 0 = UTINYDB_DEFAULT_MAX_FILE_BYTES   */
 } UTinyDBOptions;
 
@@ -799,6 +811,102 @@ UTINYDB_API int utinydb_is_dirty(const UTinyDB *db);
  * which saves once if dirty. Nesting is counted. */
 UTINYDB_API void utinydb_begin_batch(UTinyDB *db);
 UTINYDB_API int  utinydb_end_batch(UTinyDB *db);  /* 1 ok / 0 save error */
+
+/* ---------------------------------------------------------- */
+/* Transactions (python db.transaction() / db.begin() parity)  */
+/* ---------------------------------------------------------- */
+/* Snapshot semantics: begin() snapshots the database into a
+ * private in-memory shadow; tx_collection() writes go to the
+ * shadow (main stays untouched — reads on the main handle keep
+ * seeing pre-transaction data). commit() swaps the shadow in and
+ * persists with ONE atomic write; a failed write restores the
+ * pre-transaction state and reports UTINYDB_ERR_TRANSACTION.
+ * rollback() discards the shadow. Nested begin() joins the
+ * outermost transaction (its commit/rollback is a no-op).
+ * Freeing an unfinished outermost transaction rolls it back. */
+
+typedef struct UTinyDBTx UTinyDBTx;
+
+/* Begin a transaction (outermost takes the snapshot). NULL on
+ * failure (UTINYDB_ERR_*). */
+UTINYDB_API UTinyDBTx *utinydb_begin(UTinyDB *db);
+
+/* Commit the outermost transaction (nested = no-op join, returns
+ * 0). 0 = ok; -1 = already finished (UTINYDB_ERR_TRANSACTION) or
+ * write failure (state restored, UTINYDB_ERR_TRANSACTION). */
+UTINYDB_API int utinydb_tx_commit(UTinyDBTx *tx);
+
+/* Rollback the outermost transaction (nested = no-op join).
+ * 0 = ok; -1 = already finished (UTINYDB_ERR_TRANSACTION). */
+UTINYDB_API int utinydb_tx_rollback(UTinyDBTx *tx);
+
+/* Collection handle bound to the transaction snapshot (creates on
+ * first use — schema/hooks of the main handle do not apply, python
+ * TransactionCollection parity). NULL on bad args. */
+UTINYDB_API UCollection *utinydb_tx_collection(UTinyDBTx *tx,
+                                               const char *name);
+
+/* 1 when this transaction joins an outer one. */
+UTINYDB_API int utinydb_tx_is_nested(const UTinyDBTx *tx);
+
+/* 1 while the transaction can still commit/rollback. */
+UTINYDB_API int utinydb_tx_active(const UTinyDBTx *tx);
+
+/* Free the handle. An unfinished OUTERMOST transaction is rolled
+ * back first (documented: abandoning a transaction discards it). */
+UTINYDB_API void utinydb_tx_free(UTinyDBTx *tx);
+
+/* ---------------------------------------------------------- */
+/* Migrations (python db.migrate / @UTinyDB.migration)         */
+/* ---------------------------------------------------------- */
+/* The live instance carries its format version (utinydb_version,
+ * written as _meta.version on save). Migrations transform the LIVE
+ * data (collections/documents — the C shape of python's fn(data)
+ * on the raw tables) and bump the version.
+ *
+ * Errors (downwards / missing link / bad step / callback failure)
+ * return -1 with utinydb_last_error() == UTINYDB_ERR_VERSION. */
+
+/* Current file-format version of this instance (1 for a legacy file
+ * without _meta). Named to avoid the library-version string
+ * utinydb_version(). */
+UTINYDB_API int utinydb_format_version(const UTinyDB *db);
+
+/* Migration callback: upgrade db in place; 0 = ok, -1 = error. */
+typedef int (*UtMigrateFn)(UTinyDB *db, void *user_data);
+
+/* Register a chain step from_version -> to_version (replaces an
+ * existing step from the same version; must be from < to).
+ * 0 = ok, -1 = invalid args (UTINYDB_ERR_INVALID). Mainly used with
+ * utinydb_migrate(db, target, NULL, NULL). */
+UTINYDB_API int utinydb_register_migration(int from_version,
+                                           int to_version,
+                                           UtMigrateFn fn,
+                                           void *user_data);
+
+/* Drop every registered step (test isolation / reset). */
+UTINYDB_API void utinydb_clear_migrations(void);
+
+/* Upgrade to target version.
+ *   fn != NULL : one-shot — fn runs once, version = target.
+ *   fn == NULL : chain — registered steps are applied in order until
+ *                target (python @migration chain).
+ * target == current returns current; target < current is an error.
+ * Returns the new version, or -1 (UTINYDB_ERR_VERSION). The change
+ * is persisted on the next save/close (python parity). */
+UTINYDB_API int utinydb_migrate(UTinyDB *db, int target,
+                                UtMigrateFn fn, void *user_data);
+
+/* ---------------------------------------------------------- */
+/* Storage observability (python size() / changed_externally()) */
+/* ---------------------------------------------------------- */
+/* Size of the backing file in bytes (0 = in-memory or missing). */
+UTINYDB_API long long utinydb_size(const UTinyDB *db);
+
+/* 1 when the file changed on disk since this handle last loaded or
+ * saved it (mtime or size differs, or the file vanished — python
+ * changed_externally()). 0 = in-memory / no stamp. */
+UTINYDB_API int utinydb_changed_externally(const UTinyDB *db);
 
 /* Last error of this instance (UTINYDB_OK when all is well).
  * NULL db -> UTINYDB_ERR_NULL. */

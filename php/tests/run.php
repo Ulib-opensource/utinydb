@@ -32,6 +32,9 @@ require __DIR__ . '/test_hooks.php';
 require __DIR__ . '/test_cache.php';
 require __DIR__ . '/test_schema.php';
 require __DIR__ . '/test_index.php';
+require __DIR__ . '/test_tx.php';
+require __DIR__ . '/test_migrate.php';
+require __DIR__ . '/test_storage.php';
 
 echo "UTinyDB (PHP) — Full Test Suite\n";
 echo "========================================\n";
@@ -211,6 +214,35 @@ run_test('test_manual_unique_violation_detected_on_reload', 'test_manual_unique_
 run_test('test_index_on_nested_field', 'test_index_on_nested_field');
 run_test('test_export_includes_meta', 'test_export_includes_meta');
 run_test('test_import_merge_keeps_local', 'test_import_merge_keeps_local');
+
+section('Transactions');
+run_test('test_tx_nested_shares_outer_commit', 'test_tx_nested_shares_outer_commit');
+run_test('test_tx_nested_rollback_discards_everything', 'test_tx_nested_rollback_discards_everything');
+run_test('test_tx_nested_handle_writes_to_outer', 'test_tx_nested_handle_writes_to_outer');
+run_test('test_tx_commit_failure_restores_state', 'test_tx_commit_failure_restores_state');
+run_test('test_tx_double_commit_rejected', 'test_tx_double_commit_rejected');
+run_test('test_tx_commit_after_rollback_rejected', 'test_tx_commit_after_rollback_rejected');
+run_test('test_tx_commit_is_saved', 'test_tx_commit_is_saved');
+run_test('test_tx_rollback_keeps_file_unchanged', 'test_tx_rollback_keeps_file_unchanged');
+run_test('test_tx_scope_helper', 'test_tx_scope_helper');
+
+section('Migrations');
+run_test('test_mig_version_property', 'test_mig_version_property');
+run_test('test_mig_one_shot', 'test_mig_one_shot');
+run_test('test_mig_registered_chain', 'test_mig_registered_chain');
+run_test('test_mig_downwards_rejected', 'test_mig_downwards_rejected');
+run_test('test_mig_missing_link', 'test_mig_missing_link');
+run_test('test_mig_auto_on_open', 'test_mig_auto_on_open');
+run_test('test_mig_persists_version', 'test_mig_persists_version');
+
+section('Storage');
+run_test('test_st_memory_size', 'test_st_memory_size');
+run_test('test_st_json_pretty_off', 'test_st_json_pretty_off');
+run_test('test_st_file_lock_exclusive', 'test_st_file_lock_exclusive');
+run_test('test_st_no_lock_by_default', 'test_st_no_lock_by_default');
+run_test('test_st_lock_released_on_close', 'test_st_lock_released_on_close');
+run_test('test_st_external_false_after_save', 'test_st_external_false_after_save');
+run_test('test_st_external_detects_and_reload', 'test_st_external_detects_and_reload');
 
 summary();
 exit($failures === 0 ? 0 : 1);

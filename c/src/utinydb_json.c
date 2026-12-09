@@ -709,7 +709,8 @@ static int jp_parse_meta(JParser *p, UTinyDB *db)
     }
     if (!jp_expect(p, '}')) { jp_leave(p); return 0; }
     jp_leave(p);
-    if (version < 1 || version > UTINYDB_FORMAT_VERSION) return 0;
+    if (version < 1 || version > utdb__max_supported_version()) return 0;
+    db->version = (int)version;   /* live version (python version) */
     return 1;
 }
 
@@ -988,7 +989,7 @@ char *utinydb__json_write(UTinyDB *db, int pretty)
     jb_indent(&b, 2, pretty);
     {
         char ver[32];
-        usnprintf(ver, sizeof(ver), "\"version\": %d,", UTINYDB_FORMAT_VERSION);
+        usnprintf(ver, sizeof(ver), "\"version\": %d,", db->version);
         jb_append(&b, ver);
     }
     jb_nl(&b, pretty);

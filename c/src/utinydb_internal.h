@@ -65,6 +65,19 @@ struct UTinyDB {
     size_t        meta_index_count;
     int           dirty;           /* unsaved mutations pending */
     int           batch_depth;     /* begin/end_batch nesting level */
+    int           tx_depth;        /* 1 while an outermost transaction
+                                    * is active (nested joins do not
+                                    * increment — python _tx_depth) */
+    int           version;         /* current file-format version of
+                                    * this instance (bumped by
+                                    * utinydb_migrate — python version) */
+    int           lock_fd;         /* held <path>.lock handle (-1 = none;
+                                    * python FileLock) */
+    int           stamp_valid;     /* stamp_* hold the last known stat */
+    long long     stamp_mtime_ns;  /* freshness stamp (mtime ns)  */
+    long long     stamp_size;      /* freshness stamp (size)      */
+    void         *active_tx;       /* UTinyDBTx* of that transaction
+                                    * (utinydb_tx.c) */
     long long     max_file_bytes;  /* load guard */
     int           last_error;      /* UTinyDBErr of last failing call */
     void         *query_cache;     /* UQueryCache* (utinydb_cache.c) */
@@ -72,6 +85,10 @@ struct UTinyDB {
     pthread_mutex_t mutex;         /* recursive: save may be re-entered */
 #endif
 };
+
+/* Migrations (utinydb_migrate.c) */
+int  utdb__auto_migrate(UTinyDB *db);      /* 1 = ok */
+int  utdb__max_supported_version(void);    /* FORMAT or registry max */
 
 /* Query cache (utinydb_cache.c) */
 void utdb__cache_invalidate(UTinyDB *db, const char *collection);

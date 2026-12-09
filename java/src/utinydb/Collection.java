@@ -22,7 +22,7 @@ import java.util.Objects;
  */
 public final class Collection {
     private final String name;
-    private final Database db;
+    private Database db;                 // non-final: transaction swap
 
     /* ---- schema + light foreign keys (session-level) ---- */
     private static final class FieldRule {
@@ -48,6 +48,11 @@ public final class Collection {
 
     /* ---- field indexes (persisted in _meta.indexes, F6) ---- */
     private final java.util.List<Index> indexes = new ArrayList<>();
+
+    /** Point this handle at another database (transaction commit). */
+    void rebindDb(Database db) {
+        this.db = db;
+    }
 
     Collection(String name, Database db) {
         this.name = name;

@@ -125,6 +125,7 @@ enum class ImportMode {
 
 class Collection;
 class Database;
+class Transaction;
 
 /* Collection name rules: non-empty, <= 64 chars, first char [A-Za-z_],
  * rest [A-Za-z0-9_-]; "_meta" is reserved for the file format. */
@@ -220,6 +221,15 @@ struct OpenOptions {
     bool      auto_save = true;      /* save after each mutation */
     bool      backup = false;        /* keep path.bak of the previous file */
     bool      read_only = false;     /* refuse all writes to disk */
+    bool      auto_migrate = false;  /* walk the registered migration
+                                      * chain on open; a bad step makes
+                                      * the open itself fail (python
+                                      * auto_migrate=True)            */
+    bool      file_lock = false;     /* exclusive non-blocking
+                                      * <path>.lock held until close
+                                      * (python file_lock=True); the
+                                      * second opener throws
+                                      * StorageError                   */
     long long max_file_bytes = DEFAULT_MAX_FILE_BYTES;  /* load guard */
 };
 
@@ -258,6 +268,30 @@ class UniqueError : public ConstraintError {
 public:
     explicit UniqueError(const std::string &what)
         : ConstraintError(what) {}
+};
+
+/* Transaction already finished, or commit failed and the transaction
+ * was rolled back (python TransactionError). */
+class TransactionError : public std::runtime_error {
+public:
+    explicit TransactionError(const std::string &what)
+        : std::runtime_error(what) {}
+};
+
+/* Storage failure: file lock held elsewhere (python StorageError). */
+class StorageError : public std::runtime_error {
+public:
+    explicit StorageError(const std::string &what)
+        : std::runtime_error(what) {}
+};
+
+/* Migration refused: downwards, missing link, bad step, or a
+ * callback that failed (python UTinyDBError with the same
+ * messages). */
+class MigrationError : public std::runtime_error {
+public:
+    explicit MigrationError(const std::string &what)
+        : std::runtime_error(what) {}
 };
 
 /* ------------------------------------------------------------
@@ -663,6 +697,7 @@ private:
     }
 
     friend class Database;
+    friend class Transaction;
 };
 
 /* ============================================================
@@ -735,6 +770,53 @@ public:
     void begin_batch();
     bool end_batch();
 
+    /* ---- Migrations (python db.migrate / @UTinyDB.migration) ---- */
+    /* The instance carries its format version (version(), written as
+     * _meta.version on save). Migrations upgrade the LIVE data
+     * (collections/documents — the C++ shape of python's fn(data))
+     * and bump the version. */
+    using MigrateFn = std::function<void(Database &)>;
+
+    /* Current file-format version of this instance (1 for a legacy
+     * file without _meta). */
+    int version() const { return version_; }
+
+    /* Backing-file size in bytes (0 = in-memory / missing) —
+     * python size(). */
+    long long size() const;
+
+    /* True when the file changed on disk since this handle last
+     * loaded or saved it — python changed_externally(). */
+    bool changed_externally() const;
+
+    /* Upgrade to target: with fn = one-shot (fn runs once, version =
+     * target); without fn = walk the registered chain. target ==
+     * version is a no-op; target < version throws MigrationError. */
+    int migrate(int target, MigrateFn fn = nullptr);
+
+    /* Register a chain step from -> to (replaces a step from the
+     * same version; must be from < to). Mainly for migrate(target). */
+    static void register_migration(int from_v, int to_v, MigrateFn fn);
+    /* Drop every registered step (test isolation / reset). */
+    static void clear_migrations();
+
+    /* ---- Transactions (python db.transaction() / db.begin()) ---- */
+    /* Snapshot semantics: begin() snapshots into a private in-memory
+     * shadow; Transaction::collection() handles write to the shadow
+     * (main reads keep seeing pre-transaction data). commit() swaps
+     * the shadow in and persists with ONE save; a failed write
+     * restores the previous state and throws TransactionError.
+     * rollback() discards the shadow. Nested begin() joins the
+     * outermost transaction. Destroying an unfinished outermost
+     * transaction rolls it back. */
+    Transaction begin();
+    /* Scope helper: fn(tx) — commit on clean exit, rollback + rethrow
+     * on exception (python `with db.transaction():`). */
+    template <class F>
+    void transaction(F &&fn);
+    /* 1 while an outermost transaction is active. */
+    bool in_transaction() const { return tx_depth_ > 0; }
+
     bool auto_save_enabled() const { return auto_save_; }
     bool pretty() const { return pretty_; }
     bool is_dirty() const { return dirty_; }
@@ -743,8 +825,12 @@ public:
     bool last_save_ok() const { return last_save_ok_; }
     const std::string &path() const { return path_; }
 
-    /* Read-only collection access (for JSON writer) */
+    /* Collection access by index (const for the JSON writer,
+     * non-const for migration callbacks). */
     const Collection &collection_at(int i) const {
+        return *collections_[static_cast<size_t>(i)];
+    }
+    Collection &collection_at(int i) {
         return *collections_[static_cast<size_t>(i)];
     }
 
@@ -776,11 +862,84 @@ private:
     int                                      batch_depth_ = 0;
     bool                                     last_save_ok_ = true;
     long long                                max_file_bytes_ = DEFAULT_MAX_FILE_BYTES;
+    int                                      tx_depth_ = 0;
+    Transaction                             *active_tx_ = nullptr;
+    int                                      version_ = FORMAT_VERSION;
+    int                                      lock_fd_ = -1;   /* <path>.lock */
+    bool                                     stamp_valid_ = false;
+    long long                                stamp_mtime_ns_ = 0;
+    long long                                stamp_size_ = 0;
+    void                                     stamp_refresh();
+
+    /* Highest version this process can read: FORMAT_VERSION or the
+     * highest registered migration target (python V2DB analogue). */
+    static int max_supported_version();
 
     LoadResult load_from_file();
 
     friend class Collection;
+    friend class Transaction;
+    friend bool detail_json_parse(Database &db, const std::string &json);
 };
+
+/* ============================================================ */
+/* Transaction — snapshot/rollback (python Transaction)          */
+/* ============================================================ */
+
+class Transaction {
+public:
+    Transaction(const Transaction &) = delete;
+    Transaction &operator=(const Transaction &) = delete;
+
+    /* Unfinished outermost transaction -> rollback (documented:
+     * abandoning a transaction discards it). */
+    ~Transaction();
+
+    /* Handle on the transaction snapshot (creates on first use;
+     * the main handle's schema/hooks do not apply — python
+     * TransactionCollection parity). */
+    Collection &collection(const std::string &name);
+    Collection &operator[](const std::string &name) {
+        return collection(name);
+    }
+
+    /* Outermost only: swap + save (throws TransactionError when
+     * already finished or the write failed — state restored).
+     * Nested commit/rollback are no-op joins. */
+    void commit();
+    void rollback();
+
+    bool nested() const noexcept { return nested_; }
+    bool active() const noexcept { return !committed_ && !rolled_back_; }
+
+private:
+    friend class Database;
+    explicit Transaction(Database *db);   /* takes the snapshot */
+
+    Database                     *db_ = nullptr;
+    std::unique_ptr<Database>     shadow_;   /* outermost only */
+    Transaction                  *outer_ = nullptr;
+    bool                          nested_ = false;
+    bool                          committed_ = false;
+    bool                          rolled_back_ = false;
+};
+
+template <class F>
+void Database::transaction(F &&fn)
+{
+    Transaction tx = begin();
+    try {
+        fn(tx);
+    } catch (...) {
+        if (tx.active()) {
+            tx.rollback();
+        }
+        throw;
+    }
+    if (tx.active()) {
+        tx.commit();                      /* may throw TransactionError */
+    }
+}
 
 /* Internal JSON functions (separate compilation unit) */
 bool        detail_json_parse(Database& db, const std::string& json);

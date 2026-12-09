@@ -3,8 +3,12 @@ package utinydb;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.TimeUnit;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -56,7 +60,18 @@ public final class Database implements AutoCloseable {
     private boolean pretty = true;
     private boolean backup = false;
     private boolean readOnly = false;
-    private boolean dirty = false;
+    boolean dirty = false;               // package: Transaction commit
+    /** Live file-format version (python version; written as _meta.version). */
+    int version = FORMAT_VERSION;
+    private RandomAccessFile lockRaf = null;   // held <path>.lock (python FileLock)
+    private FileChannel lockCh = null;
+    private FileLock fileLockHeld = null;
+    private boolean stampValid = false;
+    private long stampMtimeNs = 0;
+    private long stampSize = 0;
+    /** 1 while an outermost transaction is active (python _tx_depth). */
+    int txDepth = 0;
+    Transaction activeTx = null;
     private int batchDepth = 0;
     private boolean lastSaveOk = true;
     private long maxFileBytes = DEFAULT_MAX_FILE_BYTES;
@@ -95,13 +110,105 @@ public final class Database implements AutoCloseable {
         db.backup = opts.backup;
         db.readOnly = opts.readOnly;
         db.maxFileBytes = opts.maxFileBytes > 0 ? opts.maxFileBytes : DEFAULT_MAX_FILE_BYTES;
+        if (opts.fileLock && db.path != null) {
+            try {
+                db.lockRaf = new RandomAccessFile(db.path + ".lock", "rw");
+                db.lockCh = db.lockRaf.getChannel();
+                db.fileLockHeld = db.lockCh.tryLock();
+            } catch (IOException | java.nio.channels.OverlappingFileLockException e) {
+                db.releaseLock();
+                // held by another opener or this JVM (python StorageError)
+                throw new StorageException(
+                        "storage: file lock unavailable: " + db.path + ".lock");
+            }
+            if (db.fileLockHeld == null) {
+                db.releaseLock();
+                throw new StorageException(
+                        "storage: file lock held: " + db.path + ".lock");
+            }
+        }
         LoadResult r = db.loadFromFile();
         if (r == LoadResult.UNUSABLE) return null;
         db.dirty = false;
+        db.stampRefresh();
+        if (opts.autoMigrate) {
+            /* Walk the registered chain as far as it goes (python
+             * auto_migrate=True with FORMAT_VERSION = chain end; no
+             * registrations = no-op). A bad step fails the open. */
+            try {
+                for (;;) {
+                    int[] st = findMigration(db.version);
+                    if (st == null) break;
+                    if (st[1] <= db.version) {
+                        throw new MigrationException("bad migration step");
+                    }
+                    db.migrate(st[1], null);
+                }
+            } catch (MigrationException e) {
+                return null;              // open fails (python)
+            }
+        }
         return db;
     }
 
     /** In-memory database: no file, auto-save off. */
+    private void releaseLock() {
+        try {
+            if (fileLockHeld != null) fileLockHeld.release();
+        } catch (IOException ignored) {
+        }
+        fileLockHeld = null;
+        try {
+            if (lockCh != null) lockCh.close();
+        } catch (IOException ignored) {
+        }
+        lockCh = null;
+        try {
+            if (lockRaf != null) lockRaf.close();
+        } catch (IOException ignored) {
+        }
+        lockRaf = null;
+    }
+
+    private void stampRefresh() {
+        if (path == null || path.isEmpty()) {
+            stampValid = false;
+            return;
+        }
+        try {
+            stampMtimeNs = Files.getLastModifiedTime(Path.of(path))
+                    .to(TimeUnit.NANOSECONDS);
+            stampSize = Files.size(Path.of(path));
+            stampValid = true;
+        } catch (IOException e) {
+            stampValid = false;
+        }
+    }
+
+    /** Backing-file size in bytes (0 = in-memory / missing) — python size(). */
+    public long size() {
+        if (path == null || path.isEmpty()) return 0;
+        try {
+            return Files.size(Path.of(path));
+        } catch (IOException e) {
+            return 0;
+        }
+    }
+
+    /** True when the file changed on disk since this handle last loaded or
+     * saved it — python changed_externally(). */
+    public boolean changedExternally() {
+        if (path == null || path.isEmpty() || !stampValid) return false;
+        try {
+            long mtimeNs = Files.getLastModifiedTime(Path.of(path))
+                    .to(TimeUnit.NANOSECONDS);
+            return mtimeNs != stampMtimeNs
+                    || Files.size(Path.of(path)) != stampSize;
+        } catch (IOException e) {
+            return true;   /* vanished = changed */
+        }
+    }
+
     public static Database memory() {
         Database db = new Database();
         db.autoSave = false;
@@ -180,6 +287,171 @@ public final class Database implements AutoCloseable {
     /* ------------------------------------------------------------ */
 
     /** Save to disk (atomic). {@code false} on I/O error or read-only. */
+    /** Exchange collection lists with another handle (transaction
+     *  commit/rollback) and rebind every incoming collection to THIS
+     *  database (Collection::db drives auto-save and back-refs). */
+    void swapCollections(Database other) {
+        List<Collection> incoming = new ArrayList<>(other.collections);
+        other.collections.clear();
+        other.collections.addAll(collections);
+        collections.clear();
+        collections.addAll(incoming);
+        for (Collection c : collections) {
+            c.rebindDb(this);
+        }
+    }
+
+    /* ---- Transactions (python db.transaction() / db.begin()) ---- */
+    /* Snapshot semantics: begin() snapshots into a private in-memory
+     * shadow; Transaction.collection() handles write to the shadow.
+     * commit() swaps + saves once (failed write restores state and
+     * throws TransactionException); rollback() discards the shadow.
+     * Nested begin() joins the outermost transaction; closing an
+     * unfinished outermost transaction rolls it back. */
+    public Transaction begin() {
+        return new Transaction(this);
+    }
+
+    /** Scope helper: commit on clean exit, rollback + rethrow on
+     *  exception (python {@code with db.transaction():}). */
+    public void transaction(java.util.function.Consumer<Transaction> fn) {
+        Transaction tx = begin();
+        try {
+            fn.accept(tx);
+        } catch (RuntimeException | Error e) {
+            if (tx.active()) {
+                tx.rollback();
+            }
+            throw e;
+        }
+        if (tx.active()) {
+            tx.commit();                  // may throw TransactionException
+        }
+    }
+
+    /** 1 while an outermost transaction is active. */
+    public boolean inTransaction() {
+        return txDepth > 0;
+    }
+
+    /* ---- Migrations (python db.migrate / @UTinyDB.migration) ---- */
+    /* The instance carries its format version ({@link #version()},
+     * written as _meta.version on save). Migrations upgrade the LIVE
+     * data (collections/documents — the Java shape of python's
+     * fn(data)) and bump the version. */
+
+    /** Current file-format version (1 for a legacy file without _meta). */
+    public int version() {
+        return version;
+    }
+
+    /**
+     * Upgrade to target: {@code fn != null} = one-shot (fn runs once,
+     * version = target); {@code fn == null} = walk the registered
+     * chain. target == version is a no-op; target &lt; version throws
+     * {@link MigrationException}. Returns the new version.
+     */
+    public int migrate(int target, java.util.function.Consumer<Database> fn) {
+        if (target < version) {
+            throw new MigrationException(
+                "cannot migrate downwards (v" + version + " -> v" + target + ")");
+        }
+        if (target == version) {
+            return version;
+        }
+        if (fn != null) {
+            fn.accept(this);
+            version = target;
+            dirty = true;                 // persisted on save/close
+            return target;
+        }
+        int current = version;
+        while (current < target) {
+            int[] st = findMigration(current);
+            if (st == null) {
+                throw new MigrationException(
+                    "no migration registered from v" + current
+                    + " (target v" + target + ")");
+            }
+            if (st[1] <= current || st[1] > target) {
+                throw new MigrationException(
+                    "bad migration step v" + current + " -> v" + st[1]
+                    + " for target v" + target);
+            }
+            MIGRATIONS.get(st[2]).fn.accept(this);
+            current = st[1];
+            version = current;
+            dirty = true;
+        }
+        return version;
+    }
+
+    /** Chain variant (python migrate(target)). */
+    public int migrate(int target) {
+        return migrate(target, null);
+    }
+
+    /**
+     * Register a chain step from -&gt; to (replaces a step from the
+     * same version; must be from &lt; to). Mainly for {@link #migrate}.
+     */
+    public static void registerMigration(int fromV, int toV,
+            java.util.function.Consumer<Database> fn) {
+        if (fn == null || fromV < 1 || toV <= fromV) {
+            throw new IllegalArgumentException(
+                "bad migration step declaration (need 1 <= from < to)");
+        }
+        for (MigStep st : MIGRATIONS) {
+            if (st.fromV == fromV) {       // replace (python dict)
+                st.toV = toV;
+                st.fn = fn;
+                return;
+            }
+        }
+        MIGRATIONS.add(new MigStep(fromV, toV, fn));
+    }
+
+    /** Drop every registered step (test isolation / reset). */
+    public static void clearMigrations() {
+        MIGRATIONS.clear();
+    }
+
+    /** Highest version this process can read: FORMAT_VERSION or the
+     *  highest registered migration target (python V2DB analogue). */
+    static int maxSupportedVersion() {
+        int maxV = FORMAT_VERSION;
+        for (MigStep st : MIGRATIONS) {
+            if (st.toV > maxV) maxV = st.toV;
+        }
+        return maxV;
+    }
+
+    /** {from, to, index} for a step starting at from, or null. */
+    private static int[] findMigration(int fromV) {
+        for (int i = 0; i < MIGRATIONS.size(); i++) {
+            MigStep st = MIGRATIONS.get(i);
+            if (st.fromV == fromV) {
+                return new int[]{st.fromV, st.toV, i};
+            }
+        }
+        return null;
+    }
+
+    private static final class MigStep {
+        int fromV;
+        int toV;
+        java.util.function.Consumer<Database> fn;
+        MigStep(int fromV, int toV, java.util.function.Consumer<Database> fn) {
+            this.fromV = fromV;
+            this.toV = toV;
+            this.fn = fn;
+        }
+    }
+
+    /** Process-global like python's class-level UTinyDB._migrations. */
+    private static final java.util.List<MigStep> MIGRATIONS =
+        new java.util.ArrayList<>();
+
     public boolean save() {
         if (path.isEmpty()) {
             dirty = false;
@@ -192,7 +464,10 @@ public final class Database implements AutoCloseable {
         }
         String json = Json.write(this, pretty);
         boolean ok = writeAtomic(path, json, backup);
-        if (ok) dirty = false;
+        if (ok) {
+            dirty = false;
+            stampRefresh();
+        }
         lastSaveOk = ok;
         return ok;
     }
@@ -212,6 +487,7 @@ public final class Database implements AutoCloseable {
         LoadResult r = loadFromFile();
         if (r == LoadResult.OK) {
             dirty = false;
+            stampRefresh();
             return true;
         }
         return false;
@@ -395,6 +671,7 @@ public final class Database implements AutoCloseable {
         if (closed) return;
         closed = true;
         if (!path.isEmpty() && dirty && !readOnly) save();
+        releaseLock();
     }
 
     /* ------------------------------------------------------------ */

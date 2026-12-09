@@ -23,6 +23,12 @@ final class Collection
     /** @var array<string, Index> field indexes (name => Index) */
     private array $indexes = [];
 
+    /** Point this handle at another database (transaction commit). @internal */
+    public function rebindDb(Database $db): void
+    {
+        $this->db = $db;
+    }
+
     public function __construct(string $name, Database $db)
     {
         $this->name = $name;

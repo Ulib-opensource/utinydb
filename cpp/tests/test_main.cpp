@@ -17,6 +17,9 @@
 #include "test_nested.cpp"
 #include "test_schema.cpp"
 #include "test_index.cpp"
+#include "test_tx.cpp"
+#include "test_migrate.cpp"
+#include "test_storage.cpp"
 
 int main(void)
 {
@@ -208,6 +211,37 @@ int main(void)
     TEST(test_index_on_nested_field);
     TEST(test_export_includes_meta);
     TEST(test_import_merge_keeps_local);
+
+    /* Transactions */
+    printf("\n--- Transactions ---\n");
+    TEST(test_tx_nested_shares_outer_commit);
+    TEST(test_tx_nested_rollback_discards_everything);
+    TEST(test_tx_nested_handle_writes_to_outer);
+    TEST(test_tx_commit_failure_restores_state);
+    TEST(test_tx_double_commit_rejected);
+    TEST(test_tx_commit_after_rollback_rejected);
+    TEST(test_tx_commit_is_saved);
+    TEST(test_tx_rollback_keeps_file_unchanged);
+
+    /* Migrations */
+    printf("\n--- Migrations ---\n");
+    TEST(test_mig_version_property);
+    TEST(test_mig_one_shot);
+    TEST(test_mig_registered_chain);
+    TEST(test_mig_downwards_rejected);
+    TEST(test_mig_missing_link);
+    TEST(test_mig_auto_on_open);
+    TEST(test_mig_persists_version);
+
+    /* Storage observability + file lock */
+    prism::println("\n--- Storage ---");
+    TEST(test_st_memory_size);
+    TEST(test_st_json_pretty_off);
+    TEST(test_st_file_lock_exclusive);
+    TEST(test_st_no_lock_by_default);
+    TEST(test_st_lock_released_on_close);
+    TEST(test_st_external_false_after_save);
+    TEST(test_st_external_detects_and_reload);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();

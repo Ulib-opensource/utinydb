@@ -38,7 +38,7 @@ public final class Json {
         buf.append("\"_meta\": {");
         nl(buf, pretty);
         indent(buf, 2, pretty);
-        buf.append("\"version\": ").append(Database.FORMAT_VERSION).append(',');
+        buf.append("\"version\": ").append(db.version).append(',');
         nl(buf, pretty);
         indent(buf, 2, pretty);
         buf.append("\"indexes\": {");
@@ -251,7 +251,7 @@ public final class Json {
             if (!p.expect(':')) return false;
 
             if (colName.equals("_meta")) {
-                if (!parseMeta(p, idxSpecs)) return false;
+                if (!parseMeta(p, db, idxSpecs)) return false;
             } else {
                 // validate BEFORE db.collection() (which throws) so a bad
                 // name fails the parse as a normal parse error
@@ -290,9 +290,11 @@ public final class Json {
     private record IdxSpec(String col, java.util.List<String> fields,
                            boolean unique) {}
 
-    /** The _meta object: validates "version" against FORMAT_VERSION
-     *  and collects _meta.indexes declarations into {@code out}. */
-    private static boolean parseMeta(Jp p, java.util.List<IdxSpec> out) {
+    /** The _meta object: validates "version" against
+     *  Database.maxSupportedVersion(), stores it on {@code db} and
+     *  collects _meta.indexes declarations into {@code out}. */
+    private static boolean parseMeta(Jp p, Database db,
+                                     java.util.List<IdxSpec> out) {
         if (!p.expect('{')) return false;
         if (p.peek() == '}') {
             p.pos++;
@@ -335,7 +337,11 @@ public final class Json {
             }
         }
         if (!p.expect('}')) return false;
-        return version >= 1 && version <= Database.FORMAT_VERSION;
+        if (version < 1 || version > Database.maxSupportedVersion()) {
+            return false;
+        }
+        db.version = (int) version;       // live version (python version)
+        return true;
     }
 
     /** _meta.indexes: {"users": [{"fields": [...], "unique": bool}]} */

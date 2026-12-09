@@ -43,7 +43,7 @@ final class Json
         $buf .= '"_meta": {';
         $buf .= self::nl($pretty);
         $buf .= self::indent(2, $pretty);
-        $buf .= '"version": ' . Database::FORMAT_VERSION . ',';
+        $buf .= '"version": ' . $db->version . ',';
         $buf .= self::nl($pretty);
         $buf .= self::indent(2, $pretty);
         $buf .= '"indexes": {';
@@ -275,7 +275,7 @@ final class Json
             }
 
             if ($colName === '_meta') {
-                if (!self::parseMeta($p, $indexes)) {
+                if (!self::parseMeta($p, $db, $indexes)) {
                     return false;
                 }
             } else {
@@ -313,7 +313,7 @@ final class Json
     }
 
     /** The _meta object: validates "version" against FORMAT_VERSION. */
-    private static function parseMeta(JsonParser $p,
+    private static function parseMeta(JsonParser $p, Database $db,
                                       array &$indexes): bool
     {
         if (!$p->expect('{')) {
@@ -370,7 +370,11 @@ final class Json
         if (!$p->expect('}')) {
             return false;
         }
-        return $version >= 1 && $version <= Database::FORMAT_VERSION;
+        if ($version < 1 || $version > Database::maxSupportedVersion()) {
+            return false;
+        }
+        $db->version = $version;          // live version (python version)
+        return true;
     }
 
     /**

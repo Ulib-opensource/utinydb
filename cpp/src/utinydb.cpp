@@ -14,6 +14,9 @@
 
 #ifndef _WIN32
   #include <unistd.h>
+  #include <fcntl.h>
+  #include <sys/file.h>
+  #include <sys/stat.h>
 #else
   #include <io.h>
 #endif
@@ -1307,6 +1310,57 @@ Database::~Database()
      * save()/last_save_ok() in normal flow. */
     if (!path_.empty() && dirty_ && !read_only_)
         save();
+#ifndef _WIN32
+    if (lock_fd_ >= 0) {
+        ::flock(lock_fd_, LOCK_UN);
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+    }
+#endif
+}
+
+void Database::stamp_refresh()
+{
+    if (path_.empty()) {
+        stamp_valid_ = false;
+        return;
+    }
+    struct stat st;
+    if (stat(path_.c_str(), &st) != 0) {
+        stamp_valid_ = false;
+        return;
+    }
+    stamp_valid_ = true;
+#ifdef _WIN32
+    stamp_mtime_ns_ = static_cast<long long>(st.st_mtime) * 1000000000LL;
+#else
+    stamp_mtime_ns_ = static_cast<long long>(st.st_mtime) * 1000000000LL
+        + static_cast<long long>(st.st_mtim.tv_nsec);
+#endif
+    stamp_size_ = static_cast<long long>(st.st_size);
+}
+
+long long Database::size() const
+{
+    if (path_.empty()) return 0;
+    struct stat st;
+    if (stat(path_.c_str(), &st) != 0) return 0;
+    return static_cast<long long>(st.st_size);
+}
+
+bool Database::changed_externally() const
+{
+    if (path_.empty() || !stamp_valid_) return false;
+    struct stat st;
+    if (stat(path_.c_str(), &st) != 0) return true;   /* vanished */
+#ifdef _WIN32
+    long long mtime_ns = static_cast<long long>(st.st_mtime) * 1000000000LL;
+#else
+    long long mtime_ns = static_cast<long long>(st.st_mtime) * 1000000000LL
+        + static_cast<long long>(st.st_mtim.tv_nsec);
+#endif
+    return mtime_ns != stamp_mtime_ns_
+        || static_cast<long long>(st.st_size) != stamp_size_;
 }
 
 std::unique_ptr<Database> Database::open(const std::string& path)
@@ -1323,6 +1377,30 @@ std::unique_ptr<Database> Database::open(const std::string& path,
     return open(path, opts);
 }
 
+namespace {
+
+struct MigStep {
+    int              from_v;
+    int              to_v;
+    Database::MigrateFn fn;
+};
+
+/* Process-global like python's class-level UTinyDB._migrations. */
+std::vector<MigStep> &migration_registry()
+{
+    static std::vector<MigStep> reg;
+    return reg;
+}
+
+const MigStep *find_migration(int from_v)
+{
+    for (const auto &st : migration_registry())
+        if (st.from_v == from_v) return &st;
+    return nullptr;
+}
+
+}   /* namespace */
+
 std::unique_ptr<Database> Database::open(const std::string& path,
                                          const OpenOptions& opts)
 {
@@ -1334,10 +1412,42 @@ std::unique_ptr<Database> Database::open(const std::string& path,
     db->read_only_ = opts.read_only;
     db->max_file_bytes_ = opts.max_file_bytes > 0
         ? opts.max_file_bytes : DEFAULT_MAX_FILE_BYTES;
+    if (opts.file_lock) {
+#ifndef _WIN32
+        std::string lp = path + ".lock";
+        int fd = ::open(lp.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            db->lock_fd_ = fd;
+        } else {
+            if (fd >= 0) ::close(fd);
+            throw StorageError("storage: file lock held: " + lp);
+        }
+#else
+        /* advisory locking is POSIX-only (documented) */
+#endif
+    }
     LoadResult r = db->load_from_file();
     if (r == LoadResult::Unusable)
         return nullptr;   /* path cannot be used as a database file */
     db->dirty_ = false;
+    db->stamp_refresh();
+    if (opts.auto_migrate) {
+        /* Walk the registered chain as far as it goes (python
+         * auto_migrate=True with FORMAT_VERSION = chain end; no
+         * registrations = no-op). A bad step fails the open. */
+        try {
+            for (;;) {
+                const MigStep *st = find_migration(db->version_);
+                if (!st) break;
+                if (st->to_v <= db->version_) {
+                    throw MigrationError("bad migration step");
+                }
+                db->migrate(st->to_v);
+            }
+        } catch (const std::exception &) {
+            return nullptr;              /* open fails (python) */
+        }
+    }
     return db;
 }
 
@@ -1397,6 +1507,78 @@ void Database::drop(const std::string& name)
     }
 }
 
+/* ---- Migrations (python db.migrate / @UTinyDB.migration) ---- */
+
+int Database::max_supported_version()
+{
+    int max_v = FORMAT_VERSION;
+    for (const auto &st : migration_registry())
+        if (st.to_v > max_v) max_v = st.to_v;
+    return max_v;
+}
+
+void Database::register_migration(int from_v, int to_v, MigrateFn fn)
+{
+    if (!fn || from_v < 1 || to_v <= from_v)
+        throw std::invalid_argument(
+            "bad migration step declaration (need 1 <= from < to)");
+    for (auto &st : migration_registry()) {
+        if (st.from_v == from_v) {       /* replace (python dict) */
+            st.to_v = to_v;
+            st.fn = std::move(fn);
+            return;
+        }
+    }
+    migration_registry().push_back(
+        MigStep{from_v, to_v, std::move(fn)});
+}
+
+void Database::clear_migrations()
+{
+    migration_registry().clear();
+}
+
+int Database::migrate(int target, MigrateFn fn)
+{
+    if (target < version_) {
+        throw MigrationError(
+            "cannot migrate downwards (v" + std::to_string(version_)
+            + " -> v" + std::to_string(target) + ")");
+    }
+    if (target == version_) {
+        return version_;
+    }
+    if (fn) {
+        /* one-shot (python migrate(target, fn)) */
+        fn(*this);
+        version_ = target;
+        dirty_ = true;                   /* persisted on save/close */
+        return target;
+    }
+    /* chain: registered steps in order until target */
+    int current = version_;
+    while (current < target) {
+        const MigStep *st = find_migration(current);
+        if (!st) {
+            throw MigrationError(
+                "no migration registered from v"
+                + std::to_string(current) + " (target v"
+                + std::to_string(target) + ")");
+        }
+        if (st->to_v <= current || st->to_v > target) {
+            throw MigrationError(
+                "bad migration step v" + std::to_string(current)
+                + " -> v" + std::to_string(st->to_v)
+                + " for target v" + std::to_string(target));
+        }
+        st->fn(*this);
+        current = st->to_v;
+        version_ = current;
+        dirty_ = true;
+    }
+    return version_;
+}
+
 /* Persistence */
 
 bool Database::save()
@@ -1413,7 +1595,10 @@ bool Database::save()
     }
     std::string json = detail_json_write(*this, pretty_);
     bool ok = write_atomic(path_, json, backup_);
-    if (ok) dirty_ = false;
+    if (ok) {
+        dirty_ = false;
+        stamp_refresh();
+    }
     last_save_ok_ = ok;
     return ok;
 }
@@ -1429,6 +1614,7 @@ bool Database::reload()
     LoadResult r = load_from_file();
     if (r == LoadResult::Ok) {
         dirty_ = false;
+        stamp_refresh();
         return true;
     }
     /* InvalidContent: collections_ already cleared -> predictable empty

@@ -4,6 +4,14 @@
 
 #include "utinydb_internal.h"
 
+#include <sys/stat.h>
+#include <sys/types.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -1432,6 +1440,8 @@ const char *utinydb_strerror(int code)
         case UTINYDB_ERR_READONLY: return "database opened read-only";
         case UTINYDB_ERR_CONSTRAINT: return "constraint violated (immutable field)";
         case UTINYDB_ERR_HOOK:      return "a hook aborted the operation";
+        case UTINYDB_ERR_TRANSACTION: return "transaction already finished or commit failed";
+        case UTINYDB_ERR_STORAGE:     return "storage failure (file lock held or backing store)";
         default:                   return "unknown error";
     }
 }
@@ -1523,7 +1533,69 @@ void utinydb_options_default(UTinyDBOptions *opts)
     opts->auto_save = 1;
     opts->backup_on_save = 0;
     opts->read_only = 0;
+    opts->auto_migrate = 0;
+    opts->file_lock = 0;
     opts->max_file_bytes = UTINYDB_DEFAULT_MAX_FILE_BYTES;
+}
+
+/* Refresh the freshness stamp from the file's current stat. */
+static void utdb__stamp_refresh(UTinyDB *db)
+{
+    if (!db || !db->path) {
+        db->stamp_valid = 0;
+        return;
+    }
+    struct stat st;
+    if (stat(db->path, &st) != 0) {
+        db->stamp_valid = 0;
+        return;
+    }
+    db->stamp_valid = 1;
+#ifdef _WIN32
+    db->stamp_mtime_ns = (long long)st.st_mtime * 1000000000LL;
+#else
+    db->stamp_mtime_ns = (long long)st.st_mtime * 1000000000LL
+        + (long long)st.st_mtim.tv_nsec;
+#endif
+    db->stamp_size = (long long)st.st_size;
+}
+
+/* Exclusive, non-blocking advisory lock on <path>.lock (python
+ * FileLock). Returns 0 = ok (or no-op when unsupported), -1 = held
+ * elsewhere. The lock file itself is left in place on release. */
+static int utdb__lock_acquire(UTinyDB *db)
+{
+#ifndef _WIN32
+    size_t plen = strlen(db->path);
+    char *lp = (char *)malloc(plen + 6);
+    if (!lp) return -1;
+    memcpy(lp, db->path, plen);
+    memcpy(lp + plen, ".lock", 6);
+    int fd = open(lp, O_RDWR | O_CREAT, 0644);
+    free(lp);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return -1;
+    }
+    db->lock_fd = fd;
+#else
+    (void)db;   /* advisory locking is POSIX-only (documented) */
+#endif
+    return 0;
+}
+
+static void utdb__lock_release(UTinyDB *db)
+{
+#ifndef _WIN32
+    if (db->lock_fd >= 0) {
+        flock(db->lock_fd, LOCK_UN);
+        close(db->lock_fd);
+        db->lock_fd = -1;
+    }
+#else
+    (void)db;
+#endif
 }
 
 UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
@@ -1546,12 +1618,32 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
     db->read_only = opts->read_only;
     db->dirty = 0;
     db->batch_depth = 0;
+    db->tx_depth = 0;
+    db->active_tx = NULL;
     db->max_file_bytes = opts->max_file_bytes > 0
         ? opts->max_file_bytes : UTINYDB_DEFAULT_MAX_FILE_BYTES;
     db->last_error = UTINYDB_OK;
+    db->version = UTINYDB_FORMAT_VERSION;
+    db->lock_fd = -1;
+    db->stamp_valid = 0;
+    db->stamp_mtime_ns = 0;
+    db->stamp_size = 0;
     db->query_cache = NULL;
     db->meta_indexes = NULL;
     db->meta_index_count = 0;
+    if (opts->file_lock && db->path) {
+        if (utdb__lock_acquire(db) != 0) {
+            /* python: second opener raises StorageError */
+            db->last_error = UTINYDB_ERR_STORAGE;
+#ifdef UTINYDB_THREAD_SAFE
+            pthread_mutex_destroy(&db->mutex);
+#endif
+            utdb__free(db->collections);
+            utdb__free(db->path);
+            utdb__free(db);
+            return NULL;
+        }
+    }
 #ifdef UTINYDB_THREAD_SAFE
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
@@ -1606,6 +1698,13 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
         }
         free(json);   /* uio buffer: libc free */
         db->dirty = 0;   /* loading is not a mutation */
+        utdb__stamp_refresh(db);
+    }
+    if (opts->auto_migrate && !utdb__auto_migrate(db)) {
+        /* python auto_migrate=True: a failed/missing chain makes
+         * the open itself fail */
+        utinydb_close(db);
+        return NULL;
     }
     return db;
 }
@@ -1629,6 +1728,29 @@ UTinyDB *utinydb_memory(void)
     return utinydb_open_opts(NULL, 1, 0);
 }
 
+long long utinydb_size(const UTinyDB *db)
+{
+    if (!db || !db->path) return 0;
+    struct stat st;
+    if (stat(db->path, &st) != 0) return 0;
+    return (long long)st.st_size;
+}
+
+int utinydb_changed_externally(const UTinyDB *db)
+{
+    if (!db || !db->path || !db->stamp_valid) return 0;
+    struct stat st;
+    if (stat(db->path, &st) != 0) return 1;   /* vanished = changed */
+#ifdef _WIN32
+    long long mtime_ns = (long long)st.st_mtime * 1000000000LL;
+#else
+    long long mtime_ns = (long long)st.st_mtime * 1000000000LL
+        + (long long)st.st_mtim.tv_nsec;
+#endif
+    return (mtime_ns != db->stamp_mtime_ns
+            || (long long)st.st_size != db->stamp_size) ? 1 : 0;
+}
+
 int utinydb_close(UTinyDB *db)
 {
     if (!db) return 1;
@@ -1639,6 +1761,7 @@ int utinydb_close(UTinyDB *db)
     utdb__clear_collections(db);
     utdb__cache_free(db);
     utdb__meta_indexes_free(db);
+    utdb__lock_release(db);
     utdb__unlock(db);
 #ifdef UTINYDB_THREAD_SAFE
     pthread_mutex_destroy(&db->mutex);
@@ -1674,7 +1797,10 @@ int utinydb_save(UTinyDB *db)
     int ok = utdb__write_atomic(db->path, json, db->backup_on_save);
     utdb__free(json);
     db->last_error = ok ? UTINYDB_OK : UTINYDB_ERR_IO;
-    if (ok) db->dirty = 0;
+    if (ok) {
+        db->dirty = 0;
+        utdb__stamp_refresh(db);
+    }
     utdb__unlock(db);
     return ok;
 }
@@ -1715,6 +1841,7 @@ int utinydb_reload(UTinyDB *db)
     db->last_error = UTINYDB_OK;
     db->dirty = 0;
     utdb__cache_invalidate(db, NULL);
+    utdb__stamp_refresh(db);
     utdb__unlock(db);
     return 1;
 }
