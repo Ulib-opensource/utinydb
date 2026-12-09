@@ -64,6 +64,15 @@ final class Database
     private int $stampMtimeNs = 0;
     private int $stampSize = 0;
 
+    /** Content codec (file flow) — python middlewares=[Codec...]. */
+    private Codec $codec = Codec::None;
+
+    /** Encrypt codec passphrase. */
+    private ?string $passphrase = null;
+
+    /** Custom backend (null = file) — python UTinyDB(storage=...). */
+    private ?Storage $storage = null;
+
     private function __construct()
     {
     }
@@ -132,8 +141,14 @@ final class Database
     public static function open(string $path, ?OpenOptions $opts = null): ?self
     {
         $opts ??= new OpenOptions();
+        if ($opts->codec === Codec::Encrypt
+            && ($opts->passphrase === null || $opts->passphrase === '')) {
+            return null;   /* EncryptionMiddleware requires a passphrase */
+        }
         $db = new self();
         $db->path = $path;
+        $db->codec = $opts->codec;
+        $db->passphrase = $opts->passphrase;
         $db->pretty = $opts->pretty;
         $db->autoSave = $opts->autoSave;
         $db->backup = $opts->backup;
@@ -177,6 +192,56 @@ final class Database
             }
         }
         return $db;
+    }
+
+    /**
+     * Open on a custom storage backend instead of a file (python
+     * UTinyDB(storage=backend)). Codecs are file-only: opts with a
+     * codec != None are rejected (python codec_requires_json_storage).
+     */
+    public static function openStorage(Storage $storage, ?OpenOptions $opts = null): ?self
+    {
+        $opts ??= new OpenOptions();
+        if ($opts->codec !== Codec::None) {
+            return null;   /* codecs are file-only */
+        }
+        $db = new self();
+        $db->storage = $storage;
+        $db->path = '';
+        $db->pretty = $opts->pretty;
+        $db->autoSave = $opts->autoSave;
+        $db->backup = $opts->backup;
+        $db->readOnly = $opts->readOnly;
+        $db->maxFileBytes = $opts->maxFileBytes > 0
+            ? $opts->maxFileBytes : self::DEFAULT_MAX_FILE_BYTES;
+        $r = $db->loadFromFile();
+        if ($r === self::LOAD_UNUSABLE) {
+            return null;
+        }
+        $db->dirty = false;
+        if ($opts->autoMigrate) {
+            try {
+                while (true) {
+                    $st = self::findMigration($db->version);
+                    if ($st === null) {
+                        break;
+                    }
+                    if ($st[1] <= $db->version) {
+                        throw new MigrationError('bad migration step');
+                    }
+                    $db->migrate($st[1]);
+                }
+            } catch (MigrationError $e) {
+                return null;              /* open fails (python) */
+            }
+        }
+        return $db;
+    }
+
+    /** True when backed by a custom storage (python storage=...). */
+    public function hasStorage(): bool
+    {
+        return $this->storage !== null;
     }
 
     /** In-memory database: no file, auto-save off. */
@@ -378,7 +443,7 @@ final class Database
 
     public function save(): bool
     {
-        if ($this->path === '') {
+        if ($this->path === '' && $this->storage === null) {
             $this->dirty = false;
             $this->lastSaveOk = true;
             return true;
@@ -388,7 +453,20 @@ final class Database
             return false;
         }
         $json = Json::write($this, $this->pretty);
-        $ok = self::writeAtomic($this->path, $json, $this->backup);
+        if ($this->storage !== null) {
+            /* custom backend receives the raw JSON text (codecs are
+             * file-only — python codec_requires_json_storage) */
+            $ok = $this->storage->save($json);
+        } elseif ($this->codec !== Codec::None) {
+            $enc = $this->codec->encode($json, $this->passphrase);
+            if ($enc === null) {
+                $this->lastSaveOk = false;
+                return false;
+            }
+            $ok = self::writeAtomic($this->path, $enc, $this->backup);
+        } else {
+            $ok = self::writeAtomic($this->path, $json, $this->backup);
+        }
         if ($ok) {
             $this->dirty = false;
             $this->stampRefresh();
@@ -404,7 +482,7 @@ final class Database
      */
     public function reload(): bool
     {
-        if ($this->path === '') {
+        if ($this->path === '' && $this->storage === null) {
             $this->dirty = false;
             return true;
         }
@@ -527,7 +605,7 @@ final class Database
 
 public function compact(): bool
     {
-        if ($this->path === '') {
+        if ($this->path === '' && $this->storage === null) {
             $this->dirty = false;
             $this->lastSaveOk = true;
             return true;
@@ -565,7 +643,8 @@ public function compact(): bool
             $this->batchDepth--;
         }
         if ($this->batchDepth === 0 && $this->dirty && $this->autoSave
-                && !$this->readOnly && $this->path !== '') {
+                && !$this->readOnly
+                && ($this->path !== '' || $this->storage !== null)) {
             return $this->save();
         }
         return true;
@@ -685,7 +764,8 @@ public function compact(): bool
             return;
         }
         $this->closed = true;
-        if ($this->path !== '' && $this->dirty && !$this->readOnly) {
+        if (($this->path !== '' || $this->storage !== null)
+            && $this->dirty && !$this->readOnly) {
             $this->save();
         }
         $this->releaseLock();
@@ -721,6 +801,18 @@ public function compact(): bool
 
     private function loadFromFile(): int
     {
+        if ($this->storage !== null) {
+            $text = $this->storage->load();
+            if ($text === null || $text === '') {
+                return self::LOAD_OK;   /* no data -> empty db */
+            }
+            try {
+                $ok = Json::parse($this, $text);
+            } catch (UniqueError $e) {
+                $ok = false;
+            }
+            return $ok ? self::LOAD_OK : self::LOAD_INVALID;
+        }
         if ($this->path === '') {
             return self::LOAD_OK;
         }
@@ -746,6 +838,13 @@ public function compact(): bool
         }
         if ($json === '') {
             return self::LOAD_OK;
+        }
+        if ($this->codec !== Codec::None) {
+            $dec = $this->codec->decode($json, $this->passphrase);
+            if ($dec === null) {
+                return self::LOAD_INVALID;   /* decode failed */
+            }
+            $json = $dec;
         }
         try {
             $ok = Json::parse($this, $json);
@@ -777,7 +876,7 @@ public function compact(): bool
      * during save can never leave a truncated JSON file. Optional
      * .bak keeps the previous version.
      */
-    private static function writeAtomic(string $target, string $content, bool $backup): bool
+    public static function writeAtomic(string $target, string $content, bool $backup): bool
     {
         $tmp = $target . '.tmp';
 

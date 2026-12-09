@@ -35,6 +35,7 @@ require __DIR__ . '/test_index.php';
 require __DIR__ . '/test_tx.php';
 require __DIR__ . '/test_migrate.php';
 require __DIR__ . '/test_storage.php';
+require __DIR__ . '/test_codecs.php';
 
 echo "UTinyDB (PHP) — Full Test Suite\n";
 echo "========================================\n";
@@ -243,6 +244,17 @@ run_test('test_st_no_lock_by_default', 'test_st_no_lock_by_default');
 run_test('test_st_lock_released_on_close', 'test_st_lock_released_on_close');
 run_test('test_st_external_false_after_save', 'test_st_external_false_after_save');
 run_test('test_st_external_detects_and_reload', 'test_st_external_detects_and_reload');
+
+section('Codecs & storage');
+run_test('test_cc_compression_roundtrip', 'test_cc_compression_roundtrip');
+run_test('test_cc_compression_reads_plain', 'test_cc_compression_reads_plain');
+run_test('test_cc_encryption_roundtrip', 'test_cc_encryption_roundtrip');
+run_test('test_cc_encryption_requires_passphrase', 'test_cc_encryption_requires_passphrase');
+run_test('test_cc_codec_requires_file_storage', 'test_cc_codec_requires_file_storage');
+run_test('test_cc_custom_backend', 'test_cc_custom_backend');
+run_test('test_cc_cache_write_through', 'test_cc_cache_write_through');
+run_test('test_cc_cache_invalidate_reread', 'test_cc_cache_invalidate_reread');
+run_test('test_cc_cache_unbound_raises', 'test_cc_cache_unbound_raises');
 
 summary();
 exit($failures === 0 ? 0 : 1);

@@ -1134,7 +1134,8 @@ final class Collection
     {
         $this->db->markDirty();
         if ($this->db->isAutoSave() && $this->db->batchDepth() === 0
-                && !$this->db->isReadOnly() && $this->db->path() !== '') {
+                && !$this->db->isReadOnly()
+                && ($this->db->path() !== '' || $this->db->hasStorage())) {
             $this->db->save();
         }
     }
