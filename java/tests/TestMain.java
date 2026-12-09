@@ -210,6 +210,17 @@ public final class TestMain {
         UTest.run("test_st_external_false_after_save", TestStorage::stExternalFalseAfterSave);
         UTest.run("test_st_external_detects_and_reload", TestStorage::stExternalDetectsAndReload);
 
+        /* Codecs + pluggable storage + caching middleware */
+        UTest.run("test_st_codec_compression_roundtrip", TestCodecs::codecCompressionRoundtrip);
+        UTest.run("test_st_codec_compression_reads_plain", TestCodecs::codecCompressionReadsPlain);
+        UTest.run("test_st_codec_encryption_roundtrip", TestCodecs::codecEncryptionRoundtrip);
+        UTest.run("test_st_codec_encryption_requires_passphrase", TestCodecs::codecEncryptionRequiresPassphrase);
+        UTest.run("test_st_codec_requires_file_storage", TestCodecs::codecRequiresFileStorage);
+        UTest.run("test_st_custom_backend", TestCodecs::customBackend);
+        UTest.run("test_st_cache_write_through", TestCodecs::cacheWriteThrough);
+        UTest.run("test_st_cache_invalidate_reread", TestCodecs::cacheInvalidateReread);
+        UTest.run("test_st_cache_unbound_raises", TestCodecs::cacheUnboundRaises);
+
         int failures = UTest.summary();
         System.exit(failures == 0 ? 0 : 1);
     }

@@ -69,6 +69,9 @@ public final class Database implements AutoCloseable {
     private boolean stampValid = false;
     private long stampMtimeNs = 0;
     private long stampSize = 0;
+    private Codec codec = Codec.NONE;      // content codec (file flow)
+    private String passphrase = null;      // Encrypt codec passphrase
+    private Storage storage = null;        // custom backend (null = file)
     /** 1 while an outermost transaction is active (python _tx_depth). */
     int txDepth = 0;
     Transaction activeTx = null;
@@ -103,8 +106,14 @@ public final class Database implements AutoCloseable {
 
     /** Open with full options. */
     public static Database open(String path, OpenOptions opts) {
+        if (opts.codec == Codec.ENCRYPT
+                && (opts.passphrase == null || opts.passphrase.isEmpty())) {
+            return null;   // EncryptionMiddleware requires a passphrase
+        }
         Database db = new Database();
         db.path = path;
+        db.codec = opts.codec;
+        db.passphrase = opts.passphrase;
         db.pretty = opts.pretty;
         db.autoSave = opts.autoSave;
         db.backup = opts.backup;
@@ -149,6 +158,49 @@ public final class Database implements AutoCloseable {
             }
         }
         return db;
+    }
+
+    /**
+     * Open on a custom storage backend instead of a file (python
+     * UTinyDB(storage=backend)). Codecs are file-only: opts.codec
+     * != NONE is rejected (python codec_requires_json_storage).
+     */
+    public static Database open(Storage storage, OpenOptions opts) {
+        if (storage == null) return null;
+        if (opts.codec != Codec.NONE) {
+            return null;   // codecs are file-only
+        }
+        Database db = new Database();
+        db.storage = storage;
+        db.path = "";
+        db.pretty = opts.pretty;
+        db.autoSave = opts.autoSave;
+        db.backup = opts.backup;
+        db.readOnly = opts.readOnly;
+        db.maxFileBytes = opts.maxFileBytes > 0 ? opts.maxFileBytes : DEFAULT_MAX_FILE_BYTES;
+        LoadResult r = db.loadFromFile();
+        if (r == LoadResult.UNUSABLE) return null;
+        db.dirty = false;
+        if (opts.autoMigrate) {
+            try {
+                for (;;) {
+                    int[] st = findMigration(db.version);
+                    if (st == null) break;
+                    if (st[1] <= db.version) {
+                        throw new MigrationException("bad migration step");
+                    }
+                    db.migrate(st[1], null);
+                }
+            } catch (MigrationException e) {
+                return null;
+            }
+        }
+        return db;
+    }
+
+    /** True when backed by a custom storage (python storage=...). */
+    boolean hasStorage() {
+        return storage != null;
     }
 
     /** In-memory database: no file, auto-save off. */
@@ -453,7 +505,7 @@ public final class Database implements AutoCloseable {
         new java.util.ArrayList<>();
 
     public boolean save() {
-        if (path.isEmpty()) {
+        if (path.isEmpty() && storage == null) {
             dirty = false;
             lastSaveOk = true;
             return true;
@@ -463,7 +515,21 @@ public final class Database implements AutoCloseable {
             return false;
         }
         String json = Json.write(this, pretty);
-        boolean ok = writeAtomic(path, json, backup);
+        boolean ok;
+        if (storage != null) {
+            // custom backend receives the raw JSON text (codecs are
+            // file-only — python codec_requires_json_storage)
+            ok = storage.save(json);
+        } else if (codec != Codec.NONE) {
+            String enc = codec.encode(json, passphrase);
+            if (enc == null) {
+                lastSaveOk = false;
+                return false;
+            }
+            ok = writeAtomic(path, enc, backup);
+        } else {
+            ok = writeAtomic(path, json, backup);
+        }
         if (ok) {
             dirty = false;
             stampRefresh();
@@ -478,7 +544,7 @@ public final class Database implements AutoCloseable {
      * database.
      */
     public boolean reload() {
-        if (path.isEmpty()) {
+        if (path.isEmpty() && storage == null) {
             dirty = false;
             return true;
         }
@@ -591,7 +657,7 @@ public final class Database implements AutoCloseable {
     }
 
     public boolean compact() {
-        if (path.isEmpty()) {
+        if (path.isEmpty() && storage == null) {
             dirty = false;
             lastSaveOk = true;
             return true;
@@ -622,7 +688,8 @@ public final class Database implements AutoCloseable {
      */
     public boolean endBatch() {
         if (batchDepth > 0) batchDepth--;
-        if (batchDepth == 0 && dirty && autoSave && !readOnly && !path.isEmpty()) {
+        if (batchDepth == 0 && dirty && autoSave && !readOnly
+                && (!path.isEmpty() || storage != null)) {
             return save();
         }
         return true;
@@ -670,7 +737,7 @@ public final class Database implements AutoCloseable {
     public void close() {
         if (closed) return;
         closed = true;
-        if (!path.isEmpty() && dirty && !readOnly) save();
+        if ((!path.isEmpty() || storage != null) && dirty && !readOnly) save();
         releaseLock();
     }
 
@@ -704,6 +771,17 @@ public final class Database implements AutoCloseable {
     enum LoadResult { OK, INVALID_CONTENT, UNUSABLE }
 
     private LoadResult loadFromFile() {
+        if (storage != null) {
+            java.util.Optional<String> text = storage.load();
+            if (text.isEmpty() || text.get().isEmpty()) return LoadResult.OK;
+            boolean parsed;
+            try {
+                parsed = Json.parse(this, text.get());
+            } catch (RuntimeException e) {
+                parsed = false;
+            }
+            return parsed ? LoadResult.OK : LoadResult.INVALID_CONTENT;
+        }
         if (path.isEmpty()) return LoadResult.OK;
         Path p = Paths.get(path);
         try {
@@ -724,6 +802,11 @@ public final class Database implements AutoCloseable {
                 return LoadResult.UNUSABLE;
             }
             if (json.isEmpty()) return LoadResult.OK;
+            if (codec != Codec.NONE) {
+                java.util.Optional<String> dec = codec.decode(json, passphrase);
+                if (dec.isEmpty()) return LoadResult.INVALID_CONTENT;
+                json = dec.get();
+            }
             boolean parsed;
             try {
                 parsed = Json.parse(this, json);
@@ -757,7 +840,7 @@ public final class Database implements AutoCloseable {
      * save can never leave a truncated JSON file. Optional {@code .bak}
      * keeps the previous version.
      */
-    private static boolean writeAtomic(String target, String content, boolean backup) {
+    static boolean writeAtomic(String target, String content, boolean backup) {
         Path t = Paths.get(target);
         Path tmp = Paths.get(target + ".tmp");
 

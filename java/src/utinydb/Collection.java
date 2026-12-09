@@ -923,7 +923,8 @@ public final class Collection {
     private void autoSave() {
         if (db == null) return;
         db.markDirty();
-        if (db.isAutoSave() && db.batchDepth() == 0 && !db.isReadOnly() && !db.path().isEmpty()) {
+        if (db.isAutoSave() && db.batchDepth() == 0 && !db.isReadOnly()
+                && (!db.path().isEmpty() || db.hasStorage())) {
             db.save();
         }
     }
