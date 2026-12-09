@@ -104,23 +104,3 @@ class TestQueryCache:
 
 def d_query_cache_keys(db):
     return list(db.query_cache._store)
-
-
-class TestSqlInvalidatesCache:
-    def test_sql_update_invalidates(self, db):
-        c = db['users']
-        assert len(c.find({'age': 30})) == 1
-        db.sql("UPDATE users SET age = 31 WHERE name = 'Alice'")
-        assert len(c.find({'age': 30})) == 0
-
-    def test_sql_delete_invalidates(self, db):
-        c = db['users']
-        c.find({'age': 20})
-        db.sql("DELETE FROM users WHERE name = 'Bob'")
-        assert len(c.find({'age': 20})) == 0
-
-    def test_sql_insert_invalidates(self, db):
-        c = db['users']
-        c.find({'age': 30})
-        db.sql("INSERT INTO users (name, age) VALUES ('Zoe', 30)")
-        assert len(c.find({'age': 30})) == 2

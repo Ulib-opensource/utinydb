@@ -5,7 +5,6 @@ base class, while still being able to distinguish failure modes::
 
     UTinyDBError
     ├── QueryError          fluent/dict query misuse, immutable _id, ...
-    ├── SQLError            SQL parse or execution error
     ├── TransactionError    commit/rollback failure
     ├── ConstraintError     schema / FK / unique violations
     │   └── UniqueError     duplicate value on a unique index
@@ -23,9 +22,6 @@ class UTinyDBError(Exception):
 class QueryError(UTinyDBError):
     """Invalid query or invalid mutation request (e.g. modifying _id)."""
 
-
-class SQLError(UTinyDBError):
-    """SQL parsing or execution failure."""
 
 
 class TransactionError(UTinyDBError):
@@ -49,6 +45,6 @@ class SerializationError(UTinyDBError):
 
 
 __all__ = [
-    'UTinyDBError', 'QueryError', 'SQLError', 'TransactionError',
+    'UTinyDBError', 'QueryError', 'TransactionError',
     'ConstraintError', 'UniqueError', 'StorageError', 'SerializationError',
 ]

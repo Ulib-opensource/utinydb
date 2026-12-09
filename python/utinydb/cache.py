@@ -5,7 +5,7 @@ Enabled with ``UTinyDB(..., query_cache=True, cache_size=N)``.
 * Only dict conditions are cached (fluent ``Query`` objects are built
   fresh on every call and have no stable key).
 * The cache is invalidated automatically after any insert, update, delete,
-  clear, import or SQL mutation on the affected collection.
+  clear or import mutation on the affected collection.
 * Results are deep-copied on get/put so callers can never mutate the
   cache by accident.
 * ``max_size`` bounds the number of entries (oldest evicted first).

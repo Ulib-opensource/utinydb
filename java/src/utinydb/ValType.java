@@ -12,5 +12,7 @@ public enum ValType {
     BOOL,
     INT,
     DOUBLE,
-    STRING
+    STRING,
+    OBJECT,
+    ARRAY
 }

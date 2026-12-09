@@ -49,3 +49,10 @@ V1.2.10 + page OWASP "CSV Injection" pour l'anti formule-injection.
 → **LIVRÉ 2026-12-07** : items 1-13 (spec `utdb-csv` v1) implémentés
   dans les 5 langages — writer/reader RFC 4180, 5 options, inférence,
   anti-injection, import atomique + ids, fixtures partagées, README.
+
+→ **LIVRÉ 2026-12-07 (F7)** : transactions (snapshot + commit/rollback,
+  join imbriqué, rollback auto au close), migrations (version live,
+  registre global, auto_migrate), storage (file_lock, size,
+  changed_externally), codecs gzip/chiffrement (wire compatible python)
+  + backends pluggables (Storage + file/caching). README sections
+  Transactions / Migrations / Storage & codecs.

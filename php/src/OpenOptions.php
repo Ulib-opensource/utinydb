@@ -18,6 +18,18 @@ final class OpenOptions
     public bool $backup = false;
     /** Refuse all disk writes: save()/exportTo()/compact() return false. */
     public bool $readOnly = false;
+    /** Walk the registered migration chain on open; a bad step makes
+     *  the open itself fail (null — python auto_migrate=True). */
+    public bool $autoMigrate = false;
+    /** Exclusive non-blocking <path>.lock held until close (python
+     *  file_lock=True); the second opener throws StorageError. */
+    public bool $fileLock = false;
+
+    /** Content codec for the file (python middlewares=[...]). */
+    public Codec $codec = Codec::None;
+
+    /** Encrypt codec requires a passphrase. */
+    public ?string $passphrase = null;
     /** Load guard: refuse files bigger than this (bytes). */
     public int $maxFileBytes = Database::DEFAULT_MAX_FILE_BYTES;
 
@@ -42,6 +54,30 @@ final class OpenOptions
     public function readOnly(bool $v): self
     {
         $this->readOnly = $v;
+        return $this;
+    }
+
+    public function autoMigrate(bool $v): self
+    {
+        $this->autoMigrate = $v;
+        return $this;
+    }
+
+    public function fileLock(bool $v): self
+    {
+        $this->fileLock = $v;
+        return $this;
+    }
+
+    public function codec(Codec $c): self
+    {
+        $this->codec = $c;
+        return $this;
+    }
+
+    public function passphrase(string $p): self
+    {
+        $this->passphrase = $p;
         return $this;
     }
 

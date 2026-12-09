@@ -12,20 +12,11 @@ from .collection import Collection
 from .errors import (
     QueryError,
     SerializationError,
-    SQLError,
     StorageError,
     UTinyDBError,
 )
 from .lockfile import FileLock
 from .middleware import Codec, Middleware
-from .sql.executor import SQLExecutor
-from .sql.parser import (
-    DeleteStmt,
-    InsertStmt,
-    SelectStmt,
-    UpdateStmt,
-    parse_sql,
-)
 from .storage import JSONStorage, MemoryStorage, Storage, StorageBase
 
 # Re-exported for backward compatibility (``from utinydb.database import UTinyDBError``).
@@ -37,7 +28,7 @@ DEFAULT_META: dict = {'version': 1, 'indexes': {}}
 
 
 class UTinyDB:
-    """Universal TinyDB — JSON file database with SQL support.
+    """Universal TinyDB — JSON file database.
 
     Args:
         path: JSON file path (None → in-memory, or pass ``storage=``).
@@ -53,7 +44,7 @@ class UTinyDB:
             without it UTinyDB is NOT multi-process safe).
         query_cache: enable the dict-condition result cache.
         cache_size: max number of cached query results.
-        max_query_rows: abort SQL statements that would examine more rows
+        max_query_rows: abort queries that would examine more rows
             (None = unlimited).
         auto_migrate: on open, apply registered migrations when the file
             version is older than ``FORMAT_VERSION``.
@@ -137,7 +128,6 @@ class UTinyDB:
                 self._release_lock()
                 raise
 
-        self._sql_executor = SQLExecutor(self)
 
     # ── Context manager ──
 
@@ -391,35 +381,6 @@ class UTinyDB:
         """Clear the default table (TinyDB ``db.truncate``)."""
         self._default().truncate()
 
-    # ── SQL ──
-
-    def sql(self, query: str, *args: Any, **kwargs: Any) -> list[dict]:
-        with self._lock:
-            stmt = parse_sql(query)
-            result = self._sql_executor.execute(stmt, args, kwargs)
-            if isinstance(result, list):
-                return result
-            return [result] if result is not None else []
-
-    def sql_one(self, query: str, *args: Any, **kwargs: Any) -> dict | None:
-        results = self.sql(query, *args, **kwargs)
-        return results[0] if results else None
-
-    def sql_exec(self, query: str, *args: Any, **kwargs: Any) -> int:
-        with self._lock:
-            stmt = parse_sql(query)
-            result = self._sql_executor.execute(stmt, args, kwargs)
-            if isinstance(result, int):
-                return result
-            if isinstance(result, dict):
-                return 1
-            return 0
-
-    def explain(self, query: str, *args: Any, **kwargs: Any) -> list[dict]:
-        """Return the execution plan for a SQL statement (no execution)."""
-        with self._lock:
-            stmt = parse_sql(query)
-            return self._sql_executor.explain(stmt, args, kwargs)
 
     # ── Query cache ──
 

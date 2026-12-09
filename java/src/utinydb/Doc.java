@@ -112,6 +112,8 @@ public final class Doc {
         if (v instanceof Long) return ValType.INT;
         if (v instanceof Double) return ValType.DOUBLE;
         if (v instanceof String) return ValType.STRING;
+        if (v instanceof java.util.Map) return ValType.OBJECT;
+        if (v instanceof java.util.List) return ValType.ARRAY;
         return ValType.NULL;
     }
 
@@ -174,9 +176,30 @@ public final class Doc {
     /** Deep-ish copy: same field values (strings immutable), same id. */
     public Doc copy() {
         Doc out = new Doc();
-        out.fields.putAll(this.fields);
+        for (Map.Entry<String, Object> e : fields.entrySet()) {
+            out.fields.put(e.getKey(), deepCopy(e.getValue()));
+        }
         out.id = this.id;
         return out;
+    }
+
+    /** Deep copy for nested values (maps/lists), identity for scalars. */
+    private static Object deepCopy(Object v) {
+        if (v instanceof java.util.Map<?, ?> m) {
+            java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+            for (Map.Entry<?, ?> e : m.entrySet()) {
+                out.put(String.valueOf(e.getKey()), deepCopy(e.getValue()));
+            }
+            return out;
+        }
+        if (v instanceof java.util.List<?> l) {
+            java.util.List<Object> out = new java.util.ArrayList<>(l.size());
+            for (Object o : l) {
+                out.add(deepCopy(o));
+            }
+            return out;
+        }
+        return v;                   /* scalars are immutable */
     }
 
     /**
@@ -197,7 +220,9 @@ public final class Doc {
     /* ------------------------------------------------------------ */
 
     /** Bypasses the {@code _id} guard — for insert/parse repair only. */
-    void setValue(String key, Object val) {
+    /** Store an arbitrary value (String/Long/Double/Boolean/null,
+     *  Map = nested object, List = nested array). */
+    public void setValue(String key, Object val) {
         fields.put(key, val);
     }
 

@@ -14,8 +14,8 @@ namespace UtinyDB;
  *   "logs": []
  * }
  *
- * Document values are flat scalars only — nested objects/arrays are
- * skipped by the parser (same policy as C/C++/Java). Documents
+ * Values are scalars plus nested objects/arrays (stored as PHP
+ * arrays — associative = object, list = array). Documents
  * missing an _id are repaired with the next auto-increment value;
  * duplicate or out-of-range _ids reject the file.
  *
@@ -43,7 +43,54 @@ final class Json
         $buf .= '"_meta": {';
         $buf .= self::nl($pretty);
         $buf .= self::indent(2, $pretty);
-        $buf .= '"version": ' . Database::FORMAT_VERSION;
+        $buf .= '"version": ' . $db->version . ',';
+        $buf .= self::nl($pretty);
+        $buf .= self::indent(2, $pretty);
+        $buf .= '"indexes": {';
+        $buf .= self::nl($pretty);
+        $first = true;
+        for ($c = 0; $c < $db->collectionCount(); $c++) {
+            $col = $db->collectionAt($c);
+            $infos = $col->indexes();
+            if ($infos === []) {
+                continue;
+            }
+            if (!$first) {
+                $buf .= ',';
+            }
+            $first = false;
+            $buf .= self::nl($pretty);
+            $buf .= self::indent(3, $pretty);
+            /* C/Java shape: {"users": [{"fields": [...],
+             * "unique": bool}]} — names are NOT persisted */
+            $buf .= self::writeString($col->name()) . ': [';
+            foreach ($infos as $i => $info) {
+                if ($i > 0) {
+                    $buf .= ', ';
+                }
+                if ($pretty) {
+                    $buf .= self::nl($pretty);
+                    $buf .= self::indent(4, $pretty);
+                }
+                $buf .= '{"fields": [';
+                foreach ($info->fields as $fi => $fv) {
+                    if ($fi > 0) {
+                        $buf .= ', ';
+                    }
+                    $buf .= self::writeString($fv);
+                }
+                $buf .= '], "unique": ' . ($info->unique ? 'true' : 'false');
+                $buf .= '}';
+            }
+            if ($pretty) {
+                $buf .= self::nl($pretty);
+                $buf .= self::indent(3, $pretty);
+            }
+            $buf .= ']';
+        }
+        $buf .= self::nl($pretty);
+        $buf .= self::indent(2, $pretty);
+        $buf .= '}';
         $buf .= self::nl($pretty);
         $buf .= self::indent(1, $pretty);
         $buf .= '}';
@@ -108,8 +155,38 @@ final class Json
         return $out . '"';
     }
 
-    private static function writeValue(mixed $v): string
+    private static function writeValue(mixed $v, int $level = 0,
+                                       bool $pretty = false): string
     {
+        if (is_array($v)) {
+            if ($v === []) {
+                return '[]';
+            }
+            $isList = \array_is_list($v);
+            $buf = $isList ? '[' : '{';
+            $first = true;
+            foreach ($v as $k => $item) {
+                if (!$first) {
+                    $buf .= ',';
+                }
+                if ($pretty) {
+                    $buf .= self::nl(true);
+                    $buf .= self::indent($level + 1, true);
+                }
+                if (!$isList) {
+                    $buf .= self::writeString((string)$k);
+                    $buf .= $pretty ? ': ' : ':';
+                }
+                $buf .= self::writeValue($item, $level + 1, $pretty);
+                $first = false;
+            }
+            if ($pretty) {
+                $buf .= self::nl(true);
+                $buf .= self::indent($level, true);
+            }
+            $buf .= $isList ? ']' : '}';
+            return $buf;
+        }
         if ($v === null) {
             return 'null';
         }
@@ -146,7 +223,7 @@ final class Json
             $buf .= self::indent($indentLevel + 1, $pretty);
             $buf .= self::writeString($k);
             $buf .= $pretty ? ': ' : ':';
-            $buf .= self::writeValue($v);
+            $buf .= self::writeValue($v, $indentLevel + 1, $pretty);
             $first = false;
         }
 
@@ -163,6 +240,8 @@ final class Json
     public static function parse(Database $db, string $json): bool
     {
         $p = new JsonParser($json);
+        /** @var list<array{string, list<string>, bool}> $indexes */
+        $indexes = [];
 
         // empty / whitespace-only input = empty database
         $p->skipWs();
@@ -196,7 +275,7 @@ final class Json
             }
 
             if ($colName === '_meta') {
-                if (!self::parseMeta($p)) {
+                if (!self::parseMeta($p, $db, $indexes)) {
                     return false;
                 }
             } else {
@@ -221,13 +300,21 @@ final class Json
         if (!$p->expect('}')) {
             return false;
         }
+        // eager index restore: documents are all loaded — a unique
+        // violation surfaces here (java restoreIndexes / C++ policy)
+        try {
+            self::restoreIndexes($db, $indexes);
+        } catch (UniqueError $e) {
+            return false;
+        }
         // refuse trailing garbage
         $p->skipWs();
         return $p->eof();
     }
 
     /** The _meta object: validates "version" against FORMAT_VERSION. */
-    private static function parseMeta(JsonParser $p): bool
+    private static function parseMeta(JsonParser $p, Database $db,
+                                      array &$indexes): bool
     {
         if (!$p->expect('{')) {
             return false;
@@ -245,7 +332,11 @@ final class Json
             if (!$p->expect(':')) {
                 return false;
             }
-            if ($key === 'version') {
+            if ($key === 'indexes') {
+                if (!self::parseMetaIndexes($p, $indexes)) {
+                    return false;
+                }
+            } elseif ($key === 'version') {
                 $c = $p->peek();
                 if ($c === '-' || ($c >= '0' && $c <= '9')) {
                     $neg = false;
@@ -279,7 +370,139 @@ final class Json
         if (!$p->expect('}')) {
             return false;
         }
-        return $version >= 1 && $version <= Database::FORMAT_VERSION;
+        if ($version < 1 || $version > Database::maxSupportedVersion()) {
+            return false;
+        }
+        $db->version = $version;          // live version (python version)
+        return true;
+    }
+
+    /**
+     * _meta.indexes = {"users": [{"fields": [...], "unique": bool}]}
+     * (C/Java file shape — index NAMES are not persisted). The
+     * specs are collected here and applied by restoreIndexes() once
+     * EVERY document of the file is loaded, so a unique violation
+     * fails the whole parse (java/C++ policy).
+     *
+     * @param list<array{string, list<string>, bool}> $indexes
+     */
+    private static function parseMetaIndexes(JsonParser $p,
+                                             array &$indexes): bool
+    {
+        if (!$p->expect('{')) {
+            return false;
+        }
+        if ($p->peek() === '}') {
+            $p->pos++;
+            return true;
+        }
+        for (;;) {
+            $colName = $p->parseString();
+            if ($colName === null || !$p->expect(':') || !$p->expect('[')) {
+                return false;
+            }
+            if ($p->peek() !== ']') {
+                for (;;) {
+                    if (!$p->expect('{')) {
+                        return false;
+                    }
+                    $fields = [];
+                    $unique = false;
+                    if ($p->peek() !== '}') {
+                        for (;;) {
+                            $k = $p->parseString();
+                            if ($k === null || !$p->expect(':')) {
+                                return false;
+                            }
+                            if ($k === 'unique') {
+                                $c = $p->peek();
+                                if ($c === 't'
+                                        && substr($p->src, $p->pos, 4) === 'true') {
+                                    $p->pos += 4;
+                                    $unique = true;
+                                } elseif ($c === 'f'
+                                        && substr($p->src, $p->pos, 5) === 'false') {
+                                    $p->pos += 5;
+                                    $unique = false;
+                                } else {
+                                    return false;
+                                }
+                            } elseif ($k === 'fields') {
+                                if (!$p->expect('[')) {
+                                    return false;
+                                }
+                                if ($p->peek() !== ']') {
+                                    for (;;) {
+                                        $f = $p->parseString();
+                                        if ($f === null) {
+                                            return false;
+                                        }
+                                        $fields[] = $f;
+                                        if ($p->peek() === ',') {
+                                            $p->pos++;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!$p->expect(']')) {
+                                    return false;
+                                }
+                            } else {
+                                self::skipValue($p);
+                            }
+                            if ($p->peek() === ',') {
+                                $p->pos++;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if (!$p->expect('}')) {
+                        return false;
+                    }
+                    if ($fields !== []) {
+                        $indexes[] = [$colName, $fields, $unique];
+                    }
+                    if ($p->peek() === ',') {
+                        $p->pos++;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if (!$p->expect(']')) {
+                return false;
+            }
+            if ($p->peek() === ',') {
+                $p->pos++;
+            } else {
+                break;
+            }
+        }
+        return $p->expect('}');
+    }
+
+    /**
+     * Apply the pending _meta.indexes declarations now that every
+     * document of the file has been loaded. A unique violation
+     * throws UniqueError — loadFromFile() maps it to an empty
+     * database (documented policy, same as C++/Java).
+     */
+    private static function restoreIndexes(Database $db,
+                                           array $pending): void
+    {
+        foreach ($pending as [$colName, $fields, $unique]) {
+            $col = $db->collection($colName);
+            /* names are not part of the file — regenerate them
+             * (C/Java: indexes are identified by their fields) */
+            $name = 'idx_' . \count($col->indexes());
+            if ($unique) {
+                $col->createUniqueIndex($name, $fields);
+            } else {
+                $col->createIndex($name, $fields);
+            }
+        }
     }
 
     /**
@@ -391,19 +614,37 @@ final class Json
         } elseif ($c === 'n') {
             $p->pos += 4;   // null
             $doc->setNull($key);
-        } else {
-            // skip unknown (nested objects/arrays — not supported in flat docs)
+        } elseif ($c === '{' || $c === '[') {
+            // nested object/array: capture the raw slice and decode it
+            $start = $p->pos;
             $depth = 0;
             while (!$p->eof()) {
                 $ch = $p->src[$p->pos];
+                if ($ch === '"') {
+                    $p->parseString();
+                    continue;
+                }
                 if ($ch === '{' || $ch === '[') {
                     $depth++;
                 } elseif ($ch === '}' || $ch === ']') {
+                    $depth--;
                     if ($depth === 0) {
+                        $p->pos++;
                         break;
                     }
-                    $depth--;
-                } elseif (($ch === ',' || $ch === '}') && $depth === 0) {
+                }
+                $p->pos++;
+            }
+            $raw = substr($p->src, $start, $p->pos - $start);
+            $decoded = json_decode($raw, true);
+            if (json_last_error() === JSON_ERROR_NONE) {
+                $doc->setValue($key, $decoded);
+            }
+        } else {
+            // unknown token: skip it
+            while (!$p->eof()) {
+                $ch = $p->src[$p->pos];
+                if ($ch === ',' || $ch === '}' || $ch === ']') {
                     break;
                 }
                 $p->pos++;
@@ -448,6 +689,39 @@ final class Json
             }
             $p->pos++;
         }
+    }
+
+    /* ============================================================ */
+    /* JSONL single-document helpers                                */
+    /* ============================================================ */
+
+    /** Compact JSON rendering of one document (a JSONL line). */
+    public static function writeDocLine(Doc $doc): string
+    {
+        return self::writeDoc($doc, 0, false);
+}
+
+    /**
+     * Parse ONE JSON object (a JSONL line). Returns null on any
+     * error (invalid JSON, trailing garbage, non-object) — the
+     * caller decides how to fail the whole import.
+     */
+    public static function parseDoc(string $s): ?Doc
+    {
+        $p = new JsonParser($s);
+        $p->skipWs();
+        if ($p->eof()) {
+            return null;
+        }
+        $doc = self::parseObject($p);
+        if ($doc === null) {
+            return null;
+        }
+        $p->skipWs();
+        if (!$p->eof()) {
+            return null;                     // trailing garbage
+        }
+        return $doc;
     }
 }
 
@@ -665,4 +939,5 @@ final class JsonParser
         }
         $doc->setDbl($key, (float) $tmp);   // malformed: best effort
     }
+
 }

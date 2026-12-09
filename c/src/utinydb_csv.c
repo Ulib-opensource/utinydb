@@ -708,6 +708,8 @@ int ucol_from_csv(UCollection *col, const char *text, const UtCsvOptions *opts)
         }
         col->docs[col->count++] = doc;
     }
+    if (ndocs > 0)
+        utdb__cache_invalidate((UTinyDB *)col->db, col->name);
     utdb__auto_save((UTinyDB *)col->db);
     UCOL_UNLOCK(col);
     utdb__free(used);

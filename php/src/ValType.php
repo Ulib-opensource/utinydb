@@ -6,9 +6,9 @@ namespace UtinyDB;
 /**
  * Runtime type of a document field value.
  *
- * UTinyDB stores flat scalar values only (like the C / C++ / Java
- * builds): null, bool, int, float, string. Nested objects and arrays
- * are skipped by the parser.
+ * Scalars: null, bool, int, float, string. Nested values are stored
+ * as PHP arrays: an associative array is an Object, a list is an
+ * Array (JSON round-trips both).
  */
 enum ValType
 {
@@ -17,4 +17,6 @@ enum ValType
     case Int;
     case Double;
     case String;
+    case Object;
+    case Array;
 }

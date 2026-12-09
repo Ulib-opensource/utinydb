@@ -73,11 +73,6 @@ class TestOrderingSemantics:
         db['t'].insert({'v': 'text'})
         assert db['t'].find(where('v').between(1, 10)) == []
 
-    def test_sql_compare_type_mismatch(self, db):
-        db['t'].insert({'v': 'text'})
-        # SQL: incomparable → no match, no crash
-        r = db.sql("SELECT * FROM t WHERE v > 10")
-        assert r == []
 
 
 class TestDatetimeSemantics:
@@ -186,15 +181,3 @@ class TestSpecialTypeEncoding:
         finally:
             if os.path.exists(path):
                 os.unlink(path)
-
-
-class TestSqlTypeSemantics:
-    def test_int_float_equality_in_sql(self, db):
-        db['t'].insert({'v': 1})
-        r = db.sql("SELECT * FROM t WHERE v = 1.0")
-        assert len(r) == 1
-
-    def test_bool_stored_as_bool(self, db):
-        db['t'].insert({'v': True})
-        r = db.sql("SELECT * FROM t WHERE v = 1")
-        assert len(r) == 1  # Python equality: True == 1

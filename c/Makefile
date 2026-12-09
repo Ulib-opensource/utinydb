@@ -46,6 +46,11 @@ CFLAGS_DBG   = $(CFLAGS_BASE) -g -O0
 CFLAGS_ASAN  = $(CFLAGS_DBG) -fsanitize=address,undefined -fno-omit-frame-pointer
 LDFLAGS_ASAN = -fsanitize=address,undefined
 
+# zlib (content codecs: gzip). Prefer plain -lz; fall back to the
+# versioned soname on systems that ship libz.so.1 without the dev
+# symlink. Override with: make ZLIB_LIBS=...
+ZLIB_LIBS ?= $(shell printf 'int main(void){return 0;}' > /tmp/utinydb_zlib_probe.c && $(CC) /tmp/utinydb_zlib_probe.c -lz -o /tmp/utinydb_zlib_probe 2>/dev/null && echo -lz || echo -l:libz.so.1)
+
 # ============================================================
 # Targets
 # ============================================================
@@ -84,7 +89,7 @@ $(OBJDIR)/uprintf.o: $(UPRINTF_SRC)/uprintf.c
 # --- Test (debug mode) ---
 test: CFLAGS = $(CFLAGS_DBG)
 test: $(LIB)
-	$(CC) $(CFLAGS) -I$(TESTDIR) $(TEST_SRCS) -L$(BUILDDIR) -lutinydb -o $(TEST_BIN)
+	$(CC) $(CFLAGS) -I$(TESTDIR) $(TEST_SRCS) -L$(BUILDDIR) -lutinydb $(ZLIB_LIBS) -o $(TEST_BIN)
 	@echo ""
 	@echo "=== Running tests ==="
 	@$(TEST_BIN)
@@ -92,7 +97,7 @@ test: $(LIB)
 # --- Test with AddressSanitizer + UBSan ---
 test-asan:
 	@mkdir -p $(OBJDIR)
-	$(CC) $(CFLAGS_ASAN) -I$(TESTDIR) $(SRCS) $(DEP_SRCS) $(TEST_SRCS) $(LDFLAGS_ASAN) -o $(BUILDDIR)/test_asan
+	$(CC) $(CFLAGS_ASAN) -I$(TESTDIR) $(SRCS) $(DEP_SRCS) $(TEST_SRCS) $(LDFLAGS_ASAN) $(ZLIB_LIBS) -o $(BUILDDIR)/test_asan
 	@echo ""
 	@echo "=== Running tests (ASan + UBSan) ==="
 	@$(BUILDDIR)/test_asan
@@ -109,7 +114,7 @@ test-threaded:
 # --- Test with Valgrind ---
 test-valgrind: CFLAGS = $(CFLAGS_DBG)
 test-valgrind: $(LIB)
-	$(CC) $(CFLAGS) -I$(TESTDIR) $(TEST_SRCS) -L$(BUILDDIR) -lutinydb -o $(TEST_BIN)
+	$(CC) $(CFLAGS) -I$(TESTDIR) $(TEST_SRCS) -L$(BUILDDIR) -lutinydb $(ZLIB_LIBS) -o $(TEST_BIN)
 	@echo ""
 	@echo "=== Running tests (Valgrind) ==="
 	valgrind --leak-check=full --show-leak-kinds=all --error-exitcode=1 --quiet $(TEST_BIN)
@@ -133,14 +138,14 @@ check: test-asan test-valgrind
 # --- Benchmarks (examples/bench.c) ---
 bench: CFLAGS = $(CFLAGS_REL)
 bench: $(LIB)
-	$(CC) $(CFLAGS) $(EXDIR)/bench.c -L$(BUILDDIR) -lutinydb -o $(BUILDDIR)/bench
+	$(CC) $(CFLAGS) $(EXDIR)/bench.c -L$(BUILDDIR) -lutinydb $(ZLIB_LIBS) -o $(BUILDDIR)/bench
 	@$(BUILDDIR)/bench
 
 # --- Shared library ---
 shared: CFLAGS = $(CFLAGS_REL) -fPIC -DUTINYDB_BUILD_SHARED
 shared:
 	@mkdir -p $(BUILDDIR)/shared
-	$(CC) $(CFLAGS) -shared $(SRCS) $(DEP_SRCS) -o $(BUILDDIR)/shared/libutinydb.so
+	$(CC) $(CFLAGS) -shared $(SRCS) $(DEP_SRCS) $(ZLIB_LIBS) -o $(BUILDDIR)/shared/libutinydb.so
 	@echo "Built $(BUILDDIR)/shared/libutinydb.so (kept out of $(BUILDDIR)/ so static linking stays default)"
 
 # --- Install (PREFIX=/usr/local by default) ---
@@ -155,5 +160,5 @@ install: build
 # --- Demo ---
 demo: CFLAGS = $(CFLAGS_DBG)
 demo: $(LIB)
-	$(CC) $(CFLAGS) $(EXDIR)/demo.c -L$(BUILDDIR) -lutinydb -o $(BUILDDIR)/demo
+	$(CC) $(CFLAGS) $(EXDIR)/demo.c -L$(BUILDDIR) -lutinydb $(ZLIB_LIBS) -o $(BUILDDIR)/demo
 	@$(BUILDDIR)/demo

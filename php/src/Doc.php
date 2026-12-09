@@ -140,6 +140,8 @@ final class Doc
             is_int($this->fields[$key]) => ValType::Int,
             is_float($this->fields[$key]) => ValType::Double,
             is_string($this->fields[$key]) => ValType::String,
+            is_array($this->fields[$key]) => \array_is_list($this->fields[$key])
+                ? ValType::Array : ValType::Object,
             default => ValType::Null,
         };
     }

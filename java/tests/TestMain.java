@@ -101,6 +101,126 @@ public final class TestMain {
         UTest.run("testCsvFixtureInjectionRfc4180", TestCsv::testCsvFixtureInjectionRfc4180);
         UTest.run("testCsvWriteMatchesReader", TestCsv::testCsvWriteMatchesReader);
 
+        UTest.run("testUpsert", TestAgg::testUpsert);
+        UTest.run("testDistinct", TestAgg::testDistinct);
+        UTest.run("testGroupBy", TestAgg::testGroupBy);
+        UTest.run("testAliases", TestAgg::testAliases);
+
+        UTest.run("testNestedParse", TestNested::testNestedParse);
+        UTest.run("testNestedRoundtrip", TestNested::testNestedRoundtrip);
+        UTest.run("testNestedQuery", TestNested::testNestedQuery);
+        UTest.run("testNestedCopy", TestNested::testNestedCopy);
+        UTest.run("testNestedCsv", TestNested::testNestedCsv);
+
+        UTest.run("testOpsIncrementDecrement", TestOps::testOpsIncrementDecrement);
+        UTest.run("testOpsSetUnset", TestOps::testOpsSetUnset);
+        UTest.run("testOpsPushPullAdd", TestOps::testOpsPushPullAdd);
+        UTest.run("testOpsMinMaxToggle", TestOps::testOpsMinMaxToggle);
+        UTest.run("testOpsTimestampRenameRemove", TestOps::testOpsTimestampRenameRemove);
+        UTest.run("testOpsIdImmutable", TestOps::testOpsIdImmutable);
+        UTest.run("testOpsUpdateById", TestOps::testOpsUpdateById);
+
+        section("JSONL + import");
+        UTest.run("testJsonlRoundtrip", TestJsonl::testJsonlRoundtrip);
+        UTest.run("testJsonlModes", TestJsonl::testJsonlModes);
+        UTest.run("testJsonlErrors", TestJsonl::testJsonlErrors);
+        UTest.run("testJsonlPreserveId", TestJsonl::testJsonlPreserveId);
+        UTest.run("testImportFrom", TestJsonl::testImportFrom);
+
+        section("Hooks");
+        UTest.run("testHooksBeforeInsert", TestHooks::testHooksBeforeInsert);
+        UTest.run("testHooksAfterInsert", TestHooks::testHooksAfterInsert);
+        UTest.run("testHooksBeforeUpdate", TestHooks::testHooksBeforeUpdate);
+        UTest.run("testHooksRejectInsert", TestHooks::testHooksRejectInsert);
+        UTest.run("testHooksRejectUpdate", TestHooks::testHooksRejectUpdate);
+        UTest.run("testHooksReplacePayload", TestHooks::testHooksReplacePayload);
+        UTest.run("testHooksDelete", TestHooks::testHooksDelete);
+        UTest.run("testHooksOps", TestHooks::testHooksOps);
+        UTest.run("testHooksOrder", TestHooks::testHooksOrder);
+        UTest.run("testHooksByIdPaths", TestHooks::testHooksByIdPaths);
+
+        section("Query cache");
+        /* Schema + foreign keys */
+        UTest.run("testSchemaRequired", TestSchema::testRequired);
+        UTest.run("testSchemaType", TestSchema::testType);
+        UTest.run("testSchemaBoolNotInt", TestSchema::testBoolNotAcceptedForInt);
+        UTest.run("testSchemaIntForDouble", TestSchema::testIntAcceptedForDoubleField);
+        UTest.run("testSchemaAllowed", TestSchema::testAllowedValues);
+        UTest.run("testSchemaDefaultInsert", TestSchema::testDefaultAppliedOnInsert);
+        UTest.run("testSchemaDefaultNoUpdate", TestSchema::testDefaultNotAppliedOnUpdate);
+        UTest.run("testSchemaCheck", TestSchema::testCheckFunction);
+        UTest.run("testSchemaOnUpdate", TestSchema::testValidationOnUpdate);
+        UTest.run("testSchemaUpdateIntact", TestSchema::testFailedUpdateLeavesDocIntact);
+        UTest.run("testSchemaSession", TestSchema::testSchemaIsSessionLevel);
+        UTest.run("testSchemaBadDefault", TestSchema::testBadDefaultRejected);
+        UTest.run("testSchemaFkOk", TestSchema::testFkOk);
+        UTest.run("testSchemaFkMissing", TestSchema::testFkMissingRef);
+        UTest.run("testSchemaFkNone", TestSchema::testFkNoneAllowed);
+        UTest.run("testSchemaFkId", TestSchema::testFkDefaultRefsId);
+        UTest.run("testSchemaFkUpdate", TestSchema::testFkValidatedOnUpdate);
+        UTest.run("testCacheHit", TestCache::testCacheHit);
+        UTest.run("testInvalidation", TestCache::testInvalidation);
+        UTest.run("testInvalidationScoped", TestCache::testInvalidationScoped);
+        UTest.run("testDisableEnable", TestCache::testDisableEnable);
+        UTest.run("testSizeBound", TestCache::testSizeBound);
+        UTest.run("testOptionsPartOfKey", TestCache::testOptionsPartOfKey);
+        UTest.run("testFindAllNotCached", TestCache::testFindAllNotCached);
+        UTest.run("testClearAndDrop", TestCache::testClearAndDrop);
+
+        section("Indexes");
+        UTest.run("testCreateIndex", TestIndex::testCreateIndex);
+        UTest.run("testIndexFind", TestIndex::testIndexFind);
+        UTest.run("testUniqueIndex", TestIndex::testUniqueIndex);
+        UTest.run("testDropIndex", TestIndex::testDropIndex);
+        UTest.run("testCompositeIndex", TestIndex::testCompositeIndex);
+        UTest.run("testIndexSameResults", TestIndex::testIndexSameResults);
+        UTest.run("testUniqueIsConstraintError", TestIndex::testUniqueIsConstraintError);
+        UTest.run("testUniqueIndexOnExistingData", TestIndex::testUniqueIndexOnExistingData);
+        UTest.run("testUniqueSurvivesReload", TestIndex::testUniqueSurvivesReload);
+        UTest.run("testManualUniqueViolationDetectedOnReload", TestIndex::testManualUniqueViolationDetectedOnReload);
+        UTest.run("testIndexOnNestedField", TestIndex::testIndexOnNestedField);
+        UTest.run("testExportIncludesMeta", TestIndex::testExportIncludesMeta);
+        UTest.run("testImportMergeKeepsLocal", TestIndex::testImportMergeKeepsLocal);
+
+        section("Transactions");
+        UTest.run("testNestedSharesOuterCommit", TestTx::testNestedSharesOuterCommit);
+        UTest.run("testNestedRollbackDiscardsEverything", TestTx::testNestedRollbackDiscardsEverything);
+        UTest.run("testNestedHandleWritesToOuter", TestTx::testNestedHandleWritesToOuter);
+        UTest.run("testCommitFailureRestoresState", TestTx::testCommitFailureRestoresState);
+        UTest.run("testDoubleCommitRejected", TestTx::testDoubleCommitRejected);
+        UTest.run("testCommitAfterRollbackRejected", TestTx::testCommitAfterRollbackRejected);
+        UTest.run("testCommitIsSaved", TestTx::testCommitIsSaved);
+        UTest.run("testRollbackKeepsFileUnchanged", TestTx::testRollbackKeepsFileUnchanged);
+
+        section("Migrations");
+        UTest.run("testVersionProperty", TestMigrate::testVersionProperty);
+        UTest.run("testOneShot", TestMigrate::testOneShot);
+        UTest.run("testRegisteredChain", TestMigrate::testRegisteredChain);
+        UTest.run("testDownwardsRejected", TestMigrate::testDownwardsRejected);
+        UTest.run("testMissingLink", TestMigrate::testMissingLink);
+        UTest.run("testAutoOnOpen", TestMigrate::testAutoOnOpen);
+        UTest.run("testPersistsVersion", TestMigrate::testPersistsVersion);
+
+        /* Storage observability + file lock */
+        UTest.run("test_st_memory_size", TestStorage::stMemorySize);
+        UTest.run("test_st_json_pretty_off", TestStorage::stJsonPrettyOff);
+        UTest.run("test_st_file_lock_exclusive", TestStorage::stFileLockExclusive);
+        UTest.run("test_st_no_lock_by_default", TestStorage::stNoLockByDefault);
+        UTest.run("test_st_lock_released_on_close", TestStorage::stLockReleasedOnClose);
+        UTest.run("test_st_external_false_after_save", TestStorage::stExternalFalseAfterSave);
+        UTest.run("test_st_external_detects_and_reload", TestStorage::stExternalDetectsAndReload);
+
+        /* Codecs + pluggable storage + caching middleware */
+        UTest.run("test_st_codec_compression_roundtrip", TestCodecs::codecCompressionRoundtrip);
+        UTest.run("test_st_codec_compression_reads_plain", TestCodecs::codecCompressionReadsPlain);
+        UTest.run("test_st_codec_encryption_roundtrip", TestCodecs::codecEncryptionRoundtrip);
+        UTest.run("test_st_codec_encryption_requires_passphrase", TestCodecs::codecEncryptionRequiresPassphrase);
+        UTest.run("test_st_codec_requires_file_storage", TestCodecs::codecRequiresFileStorage);
+        UTest.run("test_st_custom_backend", TestCodecs::customBackend);
+        UTest.run("test_st_cache_write_through", TestCodecs::cacheWriteThrough);
+        UTest.run("test_st_cache_invalidate_reread", TestCodecs::cacheInvalidateReread);
+        UTest.run("test_st_cache_unbound_raises", TestCodecs::cacheUnboundRaises);
+
         int failures = UTest.summary();
         System.exit(failures == 0 ? 0 : 1);
     }

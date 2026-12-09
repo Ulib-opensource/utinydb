@@ -126,6 +126,8 @@ static Value jp_parse_number(JParser& p)
 }
 
 /* Parse a JSON value and set it on a doc */
+static Value jp_parse_value(JParser &p);
+
 static void jp_parse_value_into(JParser& p, Doc& doc, const std::string& key)
 {
     char c = jp_peek(p);
@@ -149,24 +151,69 @@ static void jp_parse_value_into(JParser& p, Doc& doc, const std::string& key)
     } else if (c == 'n') {
         p.pos += 4; /* null */
         doc.set_null(key);
+    } else if (c == '{' || c == '[') {
+        Value v = jp_parse_value(p);
+        if (const auto *o = std::get_if<std::shared_ptr<Doc>>(&v)) {
+            if (*o) doc.set_object(key, **o);
+        } else if (const auto *a =
+                       std::get_if<std::shared_ptr<ValueArray>>(&v)) {
+            if (*a) doc.set_array(key, (*a)->items);
+        } else {
+            doc.set_null(key);
+        }
     } else {
-        /* Skip unknown (nested objects/arrays — not supported in flat docs) */
-        int depth = 0;
+        /* unknown token: skip to the value boundary */
         while (p.pos < p.len) {
             char ch = p.src[p.pos];
-            if (ch == '{' || ch == '[') depth++;
-            else if (ch == '}' || ch == ']') {
-                if (depth == 0) break;
-                depth--;
-            } else if ((ch == ',' || ch == '}') && depth == 0) {
-                break;
-            }
+            if (ch == ',' || ch == '}' || ch == ']') break;
             p.pos++;
         }
     }
 }
 
-/* Parse a JSON object into a Doc */
+static std::unique_ptr<Doc> jp_parse_object(JParser& p);
+
+/* Parse any JSON value: scalar, object (shared Doc) or array. */
+static Value jp_parse_value(JParser &p)
+{
+    char c = jp_peek(p);
+    if (c == '\0') return nullptr;
+    if (c == '"') {
+        std::string s;
+        if (jp_parse_string(p, s)) return s;
+        return nullptr;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) return jp_parse_number(p);
+    if (c == 't') { p.pos += 4; return true; }
+    if (c == 'f') { p.pos += 5; return false; }
+    if (c == 'n') { p.pos += 4; return nullptr; }
+    if (c == '{') {
+        std::unique_ptr<Doc> d = jp_parse_object(p);
+        if (!d) return nullptr;
+        return std::shared_ptr<Doc>(std::move(d));
+    }
+    if (c == '[') {
+        p.pos++;                     /* '[' */
+        auto vec = std::make_shared<ValueArray>();
+        if (jp_peek(p) == ']') {
+            p.pos++;
+            return vec;
+        }
+        for (;;) {
+            vec->items.push_back(jp_parse_value(p));
+            char n = jp_peek(p);
+            if (n == ',') {
+                p.pos++;
+                continue;
+            }
+            if (n == ']') p.pos++;
+            break;
+        }
+        return vec;
+    }
+    return nullptr;
+}
+
 static std::unique_ptr<Doc> jp_parse_object(JParser& p)
 {
     if (!jp_expect(p, '{')) return nullptr;
@@ -189,7 +236,7 @@ static std::unique_ptr<Doc> jp_parse_object(JParser& p)
         else
             break;
     }
-    jp_expect(p, '}');
+    if (!jp_expect(p, '}')) return nullptr;   /* unterminated object */
 
     /* Set _id from document field */
     doc->sync_id_from_field();
@@ -276,15 +323,96 @@ static void jp_skip_value(JParser& p)
     }
 }
 
-/* Parse the _meta object: validates "version" against FORMAT_VERSION. */
-static bool jp_parse_meta(JParser& p)
+/* One raw _meta.indexes entry (moved into Database::pending). */
+struct RawMetaIdx {
+    std::string collection;
+    std::vector<std::string> fields;
+    bool unique = false;
+};
+
+/* Parse _meta.indexes: {"users": [{"fields": [...], "unique": bool}]} */
+static bool jp_parse_meta_indexes(JParser& p,
+                                  std::vector<RawMetaIdx>& out)
+{
+    if (!jp_expect(p, '{')) return false;
+    if (jp_peek(p) == '}') { p.pos++; return true; }
+    for (;;) {
+        std::string col;
+        if (!jp_parse_string(p, col)) return false;
+        if (!jp_expect(p, ':') || !jp_expect(p, '[')) return false;
+        if (jp_peek(p) != ']') {
+            for (;;) {
+                if (!jp_expect(p, '{')) return false;
+                RawMetaIdx spec;
+                spec.collection = col;
+                if (jp_peek(p) != '}') {
+                    for (;;) {
+                        std::string k;
+                        if (!jp_parse_string(p, k)) return false;
+                        if (!jp_expect(p, ':')) return false;
+                        if (k == "fields") {
+                            if (!jp_expect(p, '[')) return false;
+                            if (jp_peek(p) != ']') {
+                                for (;;) {
+                                    std::string f;
+                                    if (!jp_parse_string(p, f))
+                                        return false;
+                                    spec.fields.push_back(f);
+                                    if (jp_peek(p) == ',') p.pos++;
+                                    else break;
+                                }
+                            }
+                            if (!jp_expect(p, ']')) return false;
+                        } else if (k == "unique") {
+                            char c = jp_peek(p);
+                            if (c == 't') {
+                                if (!jp_expect(p, 't') ||
+                                    !jp_expect(p, 'r') ||
+                                    !jp_expect(p, 'u') ||
+                                    !jp_expect(p, 'e'))
+                                    return false;
+                                spec.unique = true;
+                            } else if (c == 'f') {
+                                if (!jp_expect(p, 'f') ||
+                                    !jp_expect(p, 'a') ||
+                                    !jp_expect(p, 'l') ||
+                                    !jp_expect(p, 's') ||
+                                    !jp_expect(p, 'e'))
+                                    return false;
+                                spec.unique = false;
+                            } else return false;
+                        } else {
+                            jp_skip_value(p);
+                        }
+                        if (jp_peek(p) == ',') p.pos++;
+                        else break;
+                    }
+                }
+                if (!jp_expect(p, '}')) return false;
+                if (!spec.fields.empty()) out.push_back(std::move(spec));
+                if (jp_peek(p) == ',') p.pos++;
+                else break;
+            }
+        }
+        if (!jp_expect(p, ']')) return false;
+        if (jp_peek(p) == ',') p.pos++;
+        else break;
+    }
+    return jp_expect(p, '}');
+}
+
+/* Parse the _meta object: captures "version" (validated by the
+ * caller against Database::max_supported_version()).
+ * Collects _meta.indexes entries into `idx_out`. */
+static bool jp_parse_meta(JParser& p, std::vector<RawMetaIdx>& idx_out,
+                          int64_t& version_out)
 {
     if (!jp_expect(p, '{')) return false;
     if (jp_peek(p) == '}') {
         p.pos++;
         return true;
     }
-    int64_t version = 1;
+    version_out = 1;
     for (;;) {
         std::string key;
         if (!jp_parse_string(p, key)) return false;
@@ -303,10 +431,12 @@ static bool jp_parse_meta(JParser& p)
                     any = true;
                 }
                 if (!any) return false;
-                version = neg ? -v : v;
+                version_out = neg ? -v : v;
             } else {
                 return false;
             }
+        } else if (key == "indexes") {
+            if (!jp_parse_meta_indexes(p, idx_out)) return false;
         } else {
             jp_skip_value(p);
         }
@@ -316,12 +446,12 @@ static bool jp_parse_meta(JParser& p)
             break;
     }
     if (!jp_expect(p, '}')) return false;
-    if (version < 1 || version > FORMAT_VERSION) return false;
     return true;
 }
 
 bool detail_json_parse(Database& db, const std::string& json)
 {
+    std::vector<RawMetaIdx> raw_idx;   /* _meta.indexes capture */
     JParser p;
     p.src = json.c_str();
     p.pos = 0;
@@ -351,7 +481,13 @@ bool detail_json_parse(Database& db, const std::string& json)
         if (!jp_expect(p, ':')) return false;
 
         if (col_name == "_meta") {
-            if (!jp_parse_meta(p)) return false;
+            int64_t meta_version = 1;
+        if (!jp_parse_meta(p, raw_idx, meta_version))
+            return false;
+        if (meta_version < 1
+                || meta_version > Database::max_supported_version())
+            return false;
+        db.version_ = static_cast<int>(meta_version);
         } else {
             /* validate BEFORE db.collection() (which throws) so a bad
              * name fails the parse as a normal parse error (item:
@@ -374,6 +510,14 @@ bool detail_json_parse(Database& db, const std::string& json)
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') p.pos++;
         else return false;
     }
+    /* eager index restore (python Collection._restore_indexes) —
+     * a unique violation throws UniqueError out of the open */
+    for (auto &spec : raw_idx) {
+        db.pending_indexes_.push_back(Database::MetaIndexSpec{
+            std::move(spec.collection), std::move(spec.fields),
+            spec.unique});
+    }
+    db.restore_indexes_();
     return true;
 }
 
@@ -418,7 +562,11 @@ static void jb_write_string(std::string& buf, const std::string& s)
     buf += '"';
 }
 
-static void jb_write_value(std::string& buf, const Value& v)
+static void jb_write_doc(std::string& buf, const Doc& doc,
+                         int indent, bool pretty);
+
+static void jb_write_value(std::string& buf, const Value& v,
+                           int indent = 0, bool pretty = false)
 {
     if (std::holds_alternative<std::nullptr_t>(v)) {
         buf += "null";
@@ -432,7 +580,40 @@ static void jb_write_value(std::string& buf, const Value& v)
         buf += num;
     } else if (std::holds_alternative<std::string>(v)) {
         jb_write_string(buf, std::get<std::string>(v));
+    } else if (const auto *obj =
+                   std::get_if<std::shared_ptr<Doc>>(&v)) {
+        if (*obj) jb_write_doc(buf, **obj, indent, pretty);
+        else buf += "null";
+    } else if (const auto *arr =
+                   std::get_if<std::shared_ptr<ValueArray>>(&v)) {
+        if (!arr || !*arr) {
+            buf += "null";
+            return;
+        }
+        buf += '[';
+        bool first = true;
+        for (const auto &e : (*arr)->items) {
+            if (!first) buf += ',';
+            if (pretty) {
+                buf += '\n';
+                for (int i = 0; i < indent + 1; i++) buf += "  ";
+            }
+            jb_write_value(buf, e, indent + 1, pretty);
+            first = false;
+        }
+        if (pretty) {
+            buf += '\n';
+            for (int i = 0; i < indent; i++) buf += "  ";
+        }
+        buf += ']';
     }
+}
+
+std::string detail_json_value(const Value &v)
+{
+    std::string buf;
+    jb_write_value(buf, v, 0, false);
+    return buf;
 }
 
 static void jb_write_doc(std::string& buf, const Doc& doc,
@@ -450,7 +631,7 @@ static void jb_write_doc(std::string& buf, const Doc& doc,
         jb_indent(buf, indent + 1, pretty);
         jb_write_string(buf, key);
         buf += pretty ? ": " : ":";
-        jb_write_value(buf, val);
+        jb_write_value(buf, val, indent + 1, pretty);
         first = false;
     }
 
@@ -472,7 +653,42 @@ std::string detail_json_write(const Database& db, bool pretty)
     buf += "\"_meta\": {";
     jb_nl(buf, pretty);
     jb_indent(buf, 2, pretty);
-    buf += "\"version\": " + std::to_string(FORMAT_VERSION);
+    buf += "\"version\": " + std::to_string(db.version()) + ",";
+    jb_nl(buf, pretty);
+    /* _meta.indexes — live registry (python DEFAULT_META shape) */
+    jb_indent(buf, 2, pretty);
+    buf += "\"indexes\": {";
+    {
+        bool first = true;
+        for (int c = 0; c < db.collection_count(); c++) {
+            const auto& col = db.collection_at(c);
+            auto infos = col.indexes();
+            if (infos.empty()) continue;
+            if (!first) buf += ',';
+            first = false;
+            jb_nl(buf, pretty);
+            jb_indent(buf, 3, pretty);
+            jb_write_string(buf, col.name());
+            buf += ": [";
+            for (size_t i = 0; i < infos.size(); i++) {
+                if (i) buf += ", ";
+                buf += "{\"fields\": [";
+                for (size_t j = 0; j < infos[i].fields.size(); j++) {
+                    if (j) buf += ", ";
+                    jb_write_string(buf, infos[i].fields[j]);
+                }
+                buf += "], \"unique\": ";
+                buf += infos[i].unique ? "true" : "false";
+                buf += "}";
+            }
+            buf += "]";
+        }
+        if (!first) {
+            jb_nl(buf, pretty);
+            jb_indent(buf, 2, pretty);
+        }
+    }
+    buf += '}';
     jb_nl(buf, pretty);
     jb_indent(buf, 1, pretty);
     buf += '}';
@@ -504,6 +720,32 @@ std::string detail_json_write(const Database& db, bool pretty)
     buf += '}';
     jb_nl(buf, pretty);
 
+    return buf;
+}
+
+/* ============================================================
+ * Single-document helpers (JSONL)
+ * ============================================================ */
+
+std::unique_ptr<Doc> detail_json_parse_doc(const std::string& s)
+{
+    JParser p;
+    p.src = s.c_str();
+    p.pos = 0;
+    p.len = static_cast<int>(s.size());
+    jp_skip_ws(p);
+    if (p.pos >= p.len) return nullptr;
+    auto doc = jp_parse_object(p);
+    if (!doc) return nullptr;
+    jp_skip_ws(p);
+    if (p.pos != p.len) return nullptr;      /* trailing garbage */
+    return doc;
+}
+
+std::string detail_json_write_doc(const Doc& d)
+{
+    std::string buf;
+    jb_write_doc(buf, d, 0, false);
     return buf;
 }
 
