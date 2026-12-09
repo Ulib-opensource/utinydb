@@ -443,6 +443,13 @@ UTINYDB_API size_t ucol_count_field(const UCollection *col, const char *field);
  * UTinyDB — Main database
  * ============================================================ */
 
+/* Content codecs (python Compression/EncryptionMiddleware). */
+typedef enum UTinyDBCodec {
+    UTINYDB_CODEC_NONE = 0,     /* store plain JSON */
+    UTINYDB_CODEC_GZIP = 1,     /* UTDBZ1: + base64(gzip(json)) */
+    UTINYDB_CODEC_ENCRYPT = 2   /* UTDBE1: + base64(nonce||xor)  */
+} UTinyDBCodec;
+
 /* Open options — pass NULL to utinydb_open_full() for defaults. */
 typedef struct {
     int         pretty;           /* 1 = indented JSON (default)          */
@@ -457,6 +464,10 @@ typedef struct {
                                    * close (python file_lock=True);
                                    * second opener -> NULL +
                                    * UTINYDB_ERR_STORAGE                 */
+    int         codec;            /* UTINYDB_CODEC_* applied to the file
+                                   * content (python middlewares=[...]);
+                                   * ENCRYPT requires passphrase != NULL */
+    const char *passphrase;       /* EncryptionMiddleware passphrase      */
     long long   max_file_bytes;   /* 0 = UTINYDB_DEFAULT_MAX_FILE_BYTES   */
 } UTinyDBOptions;
 
@@ -907,6 +918,44 @@ UTINYDB_API long long utinydb_size(const UTinyDB *db);
  * saved it (mtime or size differs, or the file vanished — python
  * changed_externally()). 0 = in-memory / no stamp. */
 UTINYDB_API int utinydb_changed_externally(const UTinyDB *db);
+
+/* ============================================================ */
+/* Pluggable storage (python StorageBase / JSONStorage /         */
+/* CachingMiddleware)                                            */
+/* ============================================================ */
+/* A storage backend exchanges the serialized JSON *text* with the
+ * database: load() returns a malloc'd buffer (NULL = no data yet),
+ * save() persists it (1 = ok).  stamp() is an opaque freshness
+ * value used by the caching wrapper (optional, NULL = never
+ * fresh).  destroy() releases ctx on utinydb_storage_free(). */
+typedef struct UTinyDBStorage {
+    void *ctx;
+    char *(*load)(void *ctx);
+    int   (*save)(void *ctx, const char *json);
+    long long (*stamp)(void *ctx);
+    void  (*destroy)(void *ctx);
+} UTinyDBStorage;
+
+/* File backend at `path` with atomic writes (python JSONStorage).
+ * Codec-free: content codecs are configured through UTinyDBOptions
+ * on the plain-path open flow. */
+UTINYDB_API UTinyDBStorage *utinydb_storage_file(const char *path,
+                                                 int backup);
+/* Read cache around an inner backend (python CachingMiddleware);
+ * the wrapper does NOT own `inner`. inner may be NULL (unbound —
+ * load() then reports failure, python "not bound to a storage"). */
+UTINYDB_API UTinyDBStorage *utinydb_storage_caching(UTinyDBStorage *inner);
+/* Free the wrapper and its ctx (never the wrapped inner). */
+UTINYDB_API void utinydb_storage_free(UTinyDBStorage *st);
+/* Drop the cached copy (python CachingMiddleware.invalidate()). */
+UTINYDB_API void utinydb_storage_cache_invalidate(UTinyDBStorage *st);
+
+/* Open a database backed by a custom storage instead of a file
+ * (python UTinyDB(storage=backend)). Codecs are file-only: opts
+ * with codec != NONE are rejected (python codec_requires_json_
+ * storage). */
+UTINYDB_API UTinyDB *utinydb_open_storage(const UTinyDBStorage *st,
+                                          const UTinyDBOptions *opts);
 
 /* Last error of this instance (UTINYDB_OK when all is well).
  * NULL db -> UTINYDB_ERR_NULL. */

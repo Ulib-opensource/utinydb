@@ -76,6 +76,9 @@ struct UTinyDB {
     int           stamp_valid;     /* stamp_* hold the last known stat */
     long long     stamp_mtime_ns;  /* freshness stamp (mtime ns)  */
     long long     stamp_size;      /* freshness stamp (size)      */
+    int           codec;           /* UTINYDB_CODEC_* (file content) */
+    char         *passphrase;      /* owned copy of opts passphrase */
+    const UTinyDBStorage *storage; /* custom backend (NULL = file) */
     void         *active_tx;       /* UTinyDBTx* of that transaction
                                     * (utinydb_tx.c) */
     long long     max_file_bytes;  /* load guard */
@@ -158,5 +161,12 @@ void utdb__unlock(UTinyDB *db);
 /* Collection-level lock via col->db (no-op if col->db == NULL) */
 #define UCOL_LOCK(col)   do { if ((col) && (col)->db) utdb__lock((col)->db); } while (0)
 #define UCOL_UNLOCK(col) do { if ((col) && (col)->db) utdb__unlock((col)->db); } while (0)
+
+/* Content codecs (utinydb_codec.c): malloc'd result, NULL = failure;
+ * encode() returns NULL for UTINYDB_CODEC_NONE (keep the raw text). */
+char *utdb__codec_encode(const char *content, int codec,
+                         const char *passphrase);
+char *utdb__codec_decode(const char *content, int codec,
+                         const char *passphrase);
 
 #endif /* UTINYDB_INTERNAL_H */

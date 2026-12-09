@@ -25,6 +25,7 @@
 #include "test_tx.c"
 #include "test_migrate.c"
 #include "test_storage.c"
+#include "test_codecs.c"
 
 int main(void)
 {
@@ -289,6 +290,18 @@ int main(void)
     TEST(test_st_lock_released_on_close);
     TEST(test_st_external_false_after_save);
     TEST(test_st_external_detects_and_reload);
+
+    /* Codecs + pluggable storage + caching middleware */
+    printf("\n--- Codecs & storage ---\n");
+    TEST(test_st_codec_compression_roundtrip);
+    TEST(test_st_codec_compression_reads_plain);
+    TEST(test_st_codec_encryption_roundtrip);
+    TEST(test_st_codec_encryption_requires_passphrase);
+    TEST(test_st_codec_requires_file_storage);
+    TEST(test_st_custom_backend);
+    TEST(test_st_cache_write_through);
+    TEST(test_st_cache_invalidate_reread);
+    TEST(test_st_cache_unbound_raises);
 
     TEST_REPORT();
     return TEST_EXIT_CODE();

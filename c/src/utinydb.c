@@ -1535,6 +1535,8 @@ void utinydb_options_default(UTinyDBOptions *opts)
     opts->read_only = 0;
     opts->auto_migrate = 0;
     opts->file_lock = 0;
+    opts->codec = UTINYDB_CODEC_NONE;
+    opts->passphrase = NULL;
     opts->max_file_bytes = UTINYDB_DEFAULT_MAX_FILE_BYTES;
 }
 
@@ -1600,6 +1602,11 @@ static void utdb__lock_release(UTinyDB *db)
 
 UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
 {
+    if (opts && opts->codec == UTINYDB_CODEC_ENCRYPT
+        && (!opts->passphrase || !opts->passphrase[0])) {
+        return NULL;   /* EncryptionMiddleware requires a passphrase */
+    }
+
     UTinyDBOptions def;
     if (!opts) {
         utinydb_options_default(&def);
@@ -1628,6 +1635,19 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
     db->stamp_valid = 0;
     db->stamp_mtime_ns = 0;
     db->stamp_size = 0;
+    db->codec = opts->codec;
+    db->passphrase = (opts->passphrase && opts->passphrase[0])
+        ? utdb__strdup(opts->passphrase) : NULL;
+    db->storage = NULL;
+    if (opts->codec == UTINYDB_CODEC_ENCRYPT && !db->passphrase) {
+#ifdef UTINYDB_THREAD_SAFE
+        pthread_mutex_destroy(&db->mutex);
+#endif
+        utdb__free(db->collections);
+        utdb__free(db->path);
+        utdb__free(db);
+        return NULL;
+    }
     db->query_cache = NULL;
     db->meta_indexes = NULL;
     db->meta_index_count = 0;
@@ -1683,8 +1703,25 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
             return NULL;
         }
         if (json[0] != '\0') {
-            if (!utinydb__json_parse(db, json)) {
-                free(json);   /* uio buffer: libc free */   /* uio buffer: libc free, not the hook */
+            char *text = json;
+            if (db->codec != UTINYDB_CODEC_NONE) {
+                text = utdb__codec_decode(json, db->codec, db->passphrase);
+                if (!text) {
+                    free(json);
+                    utdb__clear_collections(db);
+                    utdb__meta_indexes_free(db);
+#ifdef UTINYDB_THREAD_SAFE
+                    pthread_mutex_destroy(&db->mutex);
+#endif
+                    utdb__free(db->collections);
+                    utdb__free(db->path);
+                    utdb__free(db);
+                    return NULL;   /* cannot decode (python decode error) */
+                }
+            }
+            if (!utinydb__json_parse(db, text)) {
+                if (text != json) free(text);
+                free(json);   /* uio buffer: libc free */
                 utdb__clear_collections(db);
                 utdb__meta_indexes_free(db);
 #ifdef UTINYDB_THREAD_SAFE
@@ -1695,6 +1732,7 @@ UTinyDB *utinydb_open_full(const char *path, const UTinyDBOptions *opts)
                 utdb__free(db);
                 return NULL;
             }
+            if (text != json) free(text);
         }
         free(json);   /* uio buffer: libc free */
         db->dirty = 0;   /* loading is not a mutation */
@@ -1756,7 +1794,7 @@ int utinydb_close(UTinyDB *db)
     if (!db) return 1;
     int ok = 1;
     utdb__lock(db);
-    if (db->path && db->dirty && !db->read_only)
+    if ((db->path || db->storage) && db->dirty && !db->read_only)
         ok = utinydb_save(db);
     utdb__clear_collections(db);
     utdb__cache_free(db);
@@ -1768,6 +1806,7 @@ int utinydb_close(UTinyDB *db)
 #endif
     utdb__free(db->collections);
     utdb__free(db->path);
+    utdb__free(db->passphrase);
     utdb__free(db);
     return ok;
 }
@@ -1781,7 +1820,7 @@ int utinydb_save(UTinyDB *db)
         utdb__unlock(db);
         return 0;
     }
-    if (!db->path) {
+    if (!db->path && !db->storage) {
         /* in-memory database: nothing to persist — not an error */
         db->last_error = UTINYDB_OK;
         db->dirty = 0;
@@ -1794,8 +1833,26 @@ int utinydb_save(UTinyDB *db)
         utdb__unlock(db);
         return 0;
     }
-    int ok = utdb__write_atomic(db->path, json, db->backup_on_save);
-    utdb__free(json);
+    int ok;
+    if (db->storage) {
+        /* custom backend receives the raw JSON text (codecs are
+         * file-only — python codec_requires_json_storage) */
+        ok = db->storage->save(db->storage->ctx, json);
+        utdb__free(json);
+    } else if (db->codec != UTINYDB_CODEC_NONE) {
+        char *enc = utdb__codec_encode(json, db->codec, db->passphrase);
+        utdb__free(json);
+        if (!enc) {
+            db->last_error = UTINYDB_ERR_IO;
+            utdb__unlock(db);
+            return 0;
+        }
+        ok = utdb__write_atomic(db->path, enc, db->backup_on_save);
+        utdb__free(enc);
+    } else {
+        ok = utdb__write_atomic(db->path, json, db->backup_on_save);
+        utdb__free(json);
+    }
     db->last_error = ok ? UTINYDB_OK : UTINYDB_ERR_IO;
     if (ok) {
         db->dirty = 0;
@@ -1816,6 +1873,32 @@ int utinydb_reload(UTinyDB *db)
         utdb__unlock(db);
         return 1;
     }
+    if (db->storage) {
+        char *text = db->storage->load(db->storage->ctx);
+        if (!text || text[0] == '\0') {
+            free(text);
+            /* no data → predictable empty state */
+            utdb__clear_collections(db);
+            utdb__cache_invalidate(db, NULL);
+            db->last_error = UTINYDB_OK;
+            db->dirty = 0;
+            utdb__unlock(db);
+            return 1;
+        }
+        int sok = utinydb__json_parse(db, text);
+        free(text);
+        if (!sok) {
+            utdb__clear_collections(db);
+            utdb__cache_invalidate(db, NULL);
+            utdb__unlock(db);
+            return 0;
+        }
+        db->last_error = UTINYDB_OK;
+        db->dirty = 0;
+        utdb__cache_invalidate(db, NULL);
+        utdb__unlock(db);
+        return 1;
+    }
     if (!uio_exists(db->path)) {
         /* no file → empty database (documented) */
         db->last_error = UTINYDB_OK;
@@ -1829,8 +1912,21 @@ int utinydb_reload(UTinyDB *db)
         utdb__unlock(db);
         return 0;
     }
-    int ok = utinydb__json_parse(db, json);
-    free(json);   /* uio buffer: libc free */
+    int ok;
+    if (db->codec != UTINYDB_CODEC_NONE) {
+        char *text = utdb__codec_decode(json, db->codec, db->passphrase);
+        free(json);
+        if (!text) {
+            db->last_error = UTINYDB_ERR_IO;
+            utdb__unlock(db);
+            return 0;
+        }
+        ok = utinydb__json_parse(db, text);
+        free(text);
+    } else {
+        ok = utinydb__json_parse(db, json);
+        free(json);   /* uio buffer: libc free */
+    }
     if (!ok) {
         /* predictable state on failure: empty database + error code */
         utdb__clear_collections(db);
@@ -2058,4 +2154,225 @@ UTinyDBErr utinydb_validate_file(const char *path)
     utinydb_close(db);
     free(json);   /* uio buffer: libc free */
     return err;
+}
+
+/* ============================================================ */
+/* Pluggable storage backends (python StorageBase / JSONStorage  */
+/* / CachingMiddleware)                                          */
+/* ============================================================ */
+
+typedef struct {
+    char *path;
+    int   backup;
+} utdb_file_ctx;
+
+static char *utdb__file_storage_load(void *ctx)
+{
+    utdb_file_ctx *fc = (utdb_file_ctx *)ctx;
+    if (!fc->path || !uio_exists(fc->path)) return NULL;
+    return uio_read(fc->path);   /* caller frees with free() */
+}
+
+static int utdb__file_storage_save(void *ctx, const char *json)
+{
+    utdb_file_ctx *fc = (utdb_file_ctx *)ctx;
+    if (!fc->path) return 0;
+    return utdb__write_atomic(fc->path, json, fc->backup);
+}
+
+static long long utdb__file_storage_stamp(void *ctx)
+{
+    utdb_file_ctx *fc = (utdb_file_ctx *)ctx;
+    if (!fc->path) return 0;
+    struct stat st;
+    if (stat(fc->path, &st) != 0) return 0;
+#ifdef _WIN32
+    long long mtime_ns = (long long)st.st_mtime * 1000000000LL;
+#else
+    long long mtime_ns = (long long)st.st_mtime * 1000000000LL
+        + (long long)st.st_mtim.tv_nsec;
+#endif
+    return mtime_ns ^ ((long long)st.st_size << 24);
+}
+
+static void utdb__file_storage_destroy(void *ctx)
+{
+    utdb_file_ctx *fc = (utdb_file_ctx *)ctx;
+    utdb__free(fc->path);
+    utdb__free(fc);
+}
+
+UTinyDBStorage *utinydb_storage_file(const char *path, int backup)
+{
+    if (!path) return NULL;
+    UTinyDBStorage *st = (UTinyDBStorage *)utdb__malloc(sizeof(*st));
+    utdb_file_ctx *fc = (utdb_file_ctx *)utdb__malloc(sizeof(*fc));
+    fc->path = utdb__strdup(path);
+    fc->backup = backup;
+    st->ctx = fc;
+    st->load = utdb__file_storage_load;
+    st->save = utdb__file_storage_save;
+    st->stamp = utdb__file_storage_stamp;
+    st->destroy = utdb__file_storage_destroy;
+    return st;
+}
+
+typedef struct {
+    UTinyDBStorage *inner;   /* not owned (python mw.inner) */
+    char           *cache;   /* owned cached JSON text or NULL */
+    int             has;
+    long long       cached_stamp;
+} utdb_cache_ctx;
+
+static char *utdb__cache_storage_load(void *ctx)
+{
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)ctx;
+    if (!cc->inner || !cc->inner->load) return NULL;   /* unbound */
+    long long st = cc->inner->stamp ? cc->inner->stamp(cc->inner->ctx) : -1;
+    if (cc->has && st == cc->cached_stamp)
+        return cc->cache ? utdb__strdup(cc->cache) : NULL;
+    char *data = cc->inner->load(cc->inner->ctx);
+    utdb__free(cc->cache);
+    cc->cache = data ? data : NULL;   /* take ownership */
+    cc->has = 1;
+    cc->cached_stamp = cc->inner->stamp
+        ? cc->inner->stamp(cc->inner->ctx) : -1;
+    return cc->cache ? utdb__strdup(cc->cache) : NULL;
+}
+
+static int utdb__cache_storage_save(void *ctx, const char *json)
+{
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)ctx;
+    if (!cc->inner || !cc->inner->save) return 0;   /* unbound */
+    if (!cc->inner->save(cc->inner->ctx, json)) return 0;
+    utdb__free(cc->cache);
+    cc->cache = utdb__strdup(json);
+    cc->has = 1;
+    cc->cached_stamp = cc->inner->stamp
+        ? cc->inner->stamp(cc->inner->ctx) : -1;
+    return 1;
+}
+
+static long long utdb__cache_storage_stamp(void *ctx)
+{
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)ctx;
+    if (!cc->inner || !cc->inner->stamp) return -1;
+    return cc->inner->stamp(cc->inner->ctx);
+}
+
+static void utdb__cache_storage_destroy(void *ctx)
+{
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)ctx;
+    utdb__free(cc->cache);
+    utdb__free(cc);
+}
+
+UTinyDBStorage *utinydb_storage_caching(UTinyDBStorage *inner)
+{
+    UTinyDBStorage *st = (UTinyDBStorage *)utdb__malloc(sizeof(*st));
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)utdb__malloc(sizeof(*cc));
+    cc->inner = inner;
+    cc->cache = NULL;
+    cc->has = 0;
+    cc->cached_stamp = 0;
+    st->ctx = cc;
+    st->load = utdb__cache_storage_load;
+    st->save = utdb__cache_storage_save;
+    st->stamp = utdb__cache_storage_stamp;
+    st->destroy = utdb__cache_storage_destroy;
+    return st;
+}
+
+void utinydb_storage_free(UTinyDBStorage *st)
+{
+    if (!st) return;
+    if (st->destroy) st->destroy(st->ctx);
+    utdb__free(st);
+}
+
+void utinydb_storage_cache_invalidate(UTinyDBStorage *st)
+{
+    if (!st || st->destroy != utdb__cache_storage_destroy) return;
+    utdb_cache_ctx *cc = (utdb_cache_ctx *)st->ctx;
+    utdb__free(cc->cache);
+    cc->cache = NULL;
+    cc->has = 0;
+    cc->cached_stamp = 0;
+}
+
+UTinyDB *utinydb_open_storage(const UTinyDBStorage *st,
+                              const UTinyDBOptions *opts)
+{
+    if (!st || !st->load) return NULL;
+    if (opts && opts->codec != UTINYDB_CODEC_NONE) {
+        return NULL;   /* codecs are file-only (python
+                        * codec_requires_json_storage) */
+    }
+
+    UTinyDBOptions def;
+    if (!opts) {
+        utinydb_options_default(&def);
+        opts = &def;
+    }
+
+    UTinyDB *db = (UTinyDB *)utdb__malloc(sizeof(UTinyDB));
+    db->path = NULL;
+    db->collections = (UCollection **)utdb__malloc(
+        sizeof(UCollection *) * UDB_INIT_CAP);
+    db->col_count = 0;
+    db->col_capacity = UDB_INIT_CAP;
+    db->auto_save = opts->auto_save;
+    db->pretty = opts->pretty;
+    db->backup_on_save = opts->backup_on_save;
+    db->read_only = opts->read_only;
+    db->dirty = 0;
+    db->batch_depth = 0;
+    db->tx_depth = 0;
+    db->active_tx = NULL;
+    db->max_file_bytes = opts->max_file_bytes > 0
+        ? opts->max_file_bytes : UTINYDB_DEFAULT_MAX_FILE_BYTES;
+    db->last_error = UTINYDB_OK;
+    db->version = UTINYDB_FORMAT_VERSION;
+    db->lock_fd = -1;
+    db->stamp_valid = 0;
+    db->stamp_mtime_ns = 0;
+    db->stamp_size = 0;
+    db->codec = UTINYDB_CODEC_NONE;
+    db->passphrase = NULL;
+    db->storage = st;
+    db->query_cache = NULL;
+    db->meta_indexes = NULL;
+    db->meta_index_count = 0;
+#ifdef UTINYDB_THREAD_SAFE
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&db->mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+#endif
+
+    char *text = st->load(st->ctx);
+    if (text && text[0] != '\0') {
+        if (!utinydb__json_parse(db, text)) {
+            free(text);
+            utdb__clear_collections(db);
+            utdb__meta_indexes_free(db);
+#ifdef UTINYDB_THREAD_SAFE
+            pthread_mutex_destroy(&db->mutex);
+#endif
+            utdb__free(db->collections);
+            utdb__free(db);
+            return NULL;
+        }
+    }
+    free(text);
+    db->dirty = 0;
+
+    if (opts->auto_migrate && !utdb__auto_migrate(db)) {
+        /* python auto_migrate=True: a failed/missing chain makes
+         * the open itself fail */
+        utinydb_close(db);
+        return NULL;
+    }
+    return db;
 }
